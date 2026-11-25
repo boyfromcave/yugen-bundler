@@ -1,0 +1,132 @@
+//! The bundler as a sidecar beside ycashd (M2, decision C-32): leaf transfers from the node's
+//! mempool, tasks to miners over the contract's JSON-RPC, finished bundles to the node by
+//! `submitbundle` (several a block). System A verified in process; System B by `b2verify` in its
+//! own process on its own queue (C-31).
+//!
+//!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
+//!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4]] \
+//!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>]
+
+use bundler_core::api::CoreApi;
+use bundler_core::b2proc::{B2Config, B2Process};
+use bundler_core::{Bundler, Config, MockVerifier, ProofVerifier, SplitPool};
+use bundler_node::node::Ycashd;
+use bundler_node::rpc::Client;
+use bundler_node::serve::{NodeFed, NodeVerifiedWallet};
+use bundler_node::sidecar::{self, Sidecar};
+use bundler_verify::{RealVerifier, SystemA};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut o: HashMap<String, String> = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let k = args[i].trim_start_matches("--").to_string();
+        if k == "no-system-a" {
+            o.insert(k, "1".into());
+            i += 1;
+        } else {
+            o.insert(k, args.get(i + 1).cloned().unwrap_or_else(|| die("missing value")));
+            i += 2;
+        }
+    }
+    let get = |k: &str, d: &str| o.get(k).cloned().unwrap_or_else(|| d.to_string());
+    let num = |k: &str, d: u64| get(k, &d.to_string()).parse::<u64>().unwrap_or_else(|_| die(k));
+    let node = Ycashd(Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) });
+    let work = std::path::PathBuf::from(get("work", "target/bundlerd"));
+
+    let a = if o.contains_key("no-system-a") { None } else { Some(SystemA::new().unwrap_or_else(|e| die(&e))) };
+    let b = o.get("b2verify").map(|bin| {
+        B2Process::new(B2Config {
+            bin: bin.into(),
+            plan: o.get("b2plan").cloned().unwrap_or_else(|| die("--b2plan")).into(),
+            rate: num("b2rate", 2) as u32,
+            work: work.join("b2"),
+            timeout: Duration::from_secs(num("b2timeout-s", 600)),
+            max_running: 1,
+            own_group: true,
+        })
+        .unwrap_or_else(|e| die(&e.to_string()))
+    });
+    let b_root = b.as_ref().map(|b| b.cfg.clone());
+    let v = Arc::new(NodeVerifiedWallet(RealVerifier { wallet: MockVerifier, a, b }));
+    let pool = Arc::new(SplitPool::new(v.clone() as Arc<dyn ProofVerifier + Send + Sync>, 2, 64, 1, num("b2queue", 4) as usize));
+    let activation = num("activation-height", yugen_ref::params::ACTIVATION_HEIGHT as u64) as u32;
+    let cfg = Config {
+        max_bundle_transfers: num("max-bundle", 4) as usize,
+        activation_height: activation,
+        sub_leaves_max: num("sub-leaves", 4) as usize,
+        // The network byte the leaf statement binds (ycash6 `NetworkByte`: 0 main, 1 test, 2 regtest).
+        network: num("network", 0) as u8,
+        // Lease sizing: predicted proof times per kind (default: card times). A laptop prover
+        // (M2 devnet) needs minutes, or every lease expires before its proof arrives.
+        predicted: bundler_core::TaskTimes {
+            a_ms: num("predict-a-ms", Config::default().predicted.a_ms),
+            b_internal_ms: num("predict-b-internal-ms", Config::default().predicted.b_internal_ms),
+            b_top_ms: num("predict-b-top-ms", Config::default().predicted.b_top_ms),
+        },
+        ..Config::default()
+    };
+    let core = Bundler::new(cfg, VerifierRef(v));
+    let api = Arc::new(CoreApi::new(core).with_pool(pool));
+    let rpc_cfg = bundler_rpc::Config { auth: o.get("auth").cloned(), ..Default::default() };
+    let _server = bundler_rpc::serve(&get("listen", "127.0.0.1:18240"), Arc::new(NodeFed(api.clone())), rpc_cfg).unwrap_or_else(|e| die(&e.to_string()));
+    let mut sc = Sidecar::new(node, api.clone(), sidecar::Config { per_block_max: num("per-block", 4) as usize, activation_height: activation, min_transfers: num("min-deliver-transfers", 1) as u32, ..Default::default() });
+    if let Some(cfg) = b_root {
+        // The root's System B top proof gets the final `b2verify root` checks before it leaves.
+        let p = B2Process::new(cfg).unwrap_or_else(|e| die(&e.to_string()));
+        sc.root_check = Some(Box::new(move |c| p.verify_root(0, c.depth, &c.root, &c.proof_b).is_ok()));
+    }
+    let mut last = (usize::MAX, 0, 0, 0);
+    let every = Duration::from_millis(num("interval-ms", 1000));
+    loop {
+        match sc.step() {
+            Ok(st) => {
+                for (t, a) in &st.absorbed {
+                    eprintln!("absorb {t} -> {a:?}");
+                }
+                let plan = api.with(|c, _| (c.nodes.len(), c.stats.subs_built, c.ready_tasks(), c.mempool.entries.len()));
+                if plan != last {
+                    eprintln!("planner: nodes {} subs_built {} ready_tasks {} mempool {}", plan.0, plan.1, plan.2, plan.3);
+                    last = plan;
+                }
+                for (r, res) in &st.delivered {
+                    eprintln!("bundle {} -> {:?}", r.iter().map(|b| format!("{b:02x}")).collect::<String>(), res);
+                }
+            }
+            Err(e) => eprintln!("node: {e:?}"),
+        }
+        std::thread::sleep(every);
+    }
+}
+
+/// The core and the pool share one verifier.
+struct VerifierRef<V>(Arc<V>);
+impl<V: ProofVerifier> ProofVerifier for VerifierRef<V> {
+    fn verify_wallet(&self, s: bundler_core::System, p: &yugen_ref::statement::Public, l: &bundler_core::B32, b: &[u8]) -> bool {
+        self.0.verify_wallet(s, p, l, b)
+    }
+    fn verify_task(&self, k: bundler_core::TaskKind, s: &bundler_core::B32, p: &[u8]) -> bool {
+        self.0.verify_task(k, s, p)
+    }
+    fn verify_task_at(&self, k: bundler_core::TaskKind, m: u8, d: u8, s: &bundler_core::B32, p: &[u8]) -> bool {
+        self.0.verify_task_at(k, m, d, s, p)
+    }
+    fn verify_task_in(&self, k: bundler_core::TaskKind, m: u8, s: &bundler_core::B32, p: &[u8]) -> bool {
+        self.0.verify_task_in(k, m, s, p)
+    }
+}
+
+impl<V: bundler_core::DepositCheck> bundler_core::DepositCheck for VerifierRef<V> {
+    fn deposit_ok(&self, t: &yugen_ref::transfer::Transfer, vin: &[yugen_ref::bundle::DepositInput], vout: &[u8]) -> bool {
+        self.0.deposit_ok(t, vin, vout)
+    }
+}
+
+fn die(m: &str) -> ! {
+    eprintln!("yugen-bundlerd: {m}");
+    std::process::exit(2)
+}

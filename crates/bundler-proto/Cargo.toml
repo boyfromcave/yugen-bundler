@@ -1,0 +1,12 @@
+[package]
+name = "bundler-proto"
+description = "Wire types of the Yugen bundler: wallet, miner, template and P2P contract (docs/contract.md), and the BundlerApi trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yugen-task-proto = { path = "../yugen-task-proto" }

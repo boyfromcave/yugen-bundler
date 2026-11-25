@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+exclude = ["third-party", "crates/bundler-verify"]
+members = ["crates/bundler-core", "crates/bundler-sim", "crates/bundler-proto", "crates/yugen-task-proto", "crates/bundler-rpc", "crates/bundler-node"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+publish = false
+version = "0.0.0"

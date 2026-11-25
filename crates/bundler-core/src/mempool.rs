@@ -1,0 +1,437 @@
+//! The mempool of pending transfers (TP-1, TP-2): admission, the nullifier index and the conflict
+//! rule, announcements against proof bodies, expiry, retention and status by `nf_1`.
+
+use crate::chain::{AppliedTransfer, ChainState};
+use crate::config::Config;
+use crate::statement::{self, consts, AnchorInfo};
+use crate::types::*;
+use crate::verify::{DepositCheck, ProofVerifier};
+use std::collections::{BTreeMap, VecDeque};
+use yugen_ref::bundle::DepositInput;
+use yugen_ref::transfer::{Transfer, FLAG_CANARY_ANY, FLAG_LEAFFEE};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletProofs {
+    pub a: Vec<u8>,
+    pub b: Vec<u8>,
+}
+
+impl WalletProofs {
+    pub fn bytes(&self) -> u64 {
+        (self.a.len() + self.b.len()) as u64
+    }
+}
+
+/// A transfer as submitted: the pending-transfer object `ptx` (bundle route) or a leaf transfer
+/// taken out of its transaction by the node.
+#[derive(Clone, Debug)]
+pub struct Submission {
+    /// The transfer in the encoding of §7.1.
+    pub transfer: Vec<u8>,
+    /// The transparent output vector, iff flag `VB` (§15.1).
+    pub vout: Option<Vec<u8>>,
+    /// The transparent inputs of a deposit.
+    pub vin: Vec<DepositInput>,
+    pub proofs: WalletProofs,
+}
+
+/// The light part of TP-1: the transfer and its two proof hashes, relayed by every node.
+#[derive(Clone, Debug)]
+pub struct Announcement {
+    pub transfer: Vec<u8>,
+    pub proof_hash: [B32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Malformed,
+    /// A canary claim or another transfer that only the leaf route carries.
+    WrongRoute,
+    FeeTooLow,
+    /// The anchor does not resolve for the next block, or the chain does not hold it.
+    AnchorWindow,
+    /// A nullifier is spent on chain.
+    Spent,
+    /// A nullifier is in flight in a transfer that this one does not out-pay (first seen wins).
+    Conflict,
+    BadProof,
+    /// The host rule of §15.9 fails for a deposit.
+    Deposit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Admitted; `replaced` names the transfer a fee bump evicted.
+    Accepted { replaced: Option<Nf> },
+    /// Already held (the same transfer): idempotent.
+    AlreadyHeld,
+    Refused(Refusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmitResult {
+    pub nf1: Option<Nf>,
+    pub route: Option<Route>,
+    pub outcome: Admit,
+}
+
+impl SubmitResult {
+    pub fn accepted(&self) -> bool {
+        !matches!(self.outcome, Admit::Refused(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryState {
+    /// Nullifiers known, proofs not held.
+    Announced,
+    /// Held with verified proofs, in no live node.
+    Pending,
+    /// Under a live sub-bundle node.
+    Covered(NodeId),
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub nf1: Nf,
+    pub transfer: Transfer,
+    pub vout: Option<Vec<u8>>,
+    pub vin: Vec<DepositInput>,
+    pub route: Route,
+    pub fee: u64,
+    pub class: u8,
+    pub anchor: AnchorInfo,
+    pub lpi: B32,
+    pub proof_hash: [B32; 2],
+    /// Dropped once a proven live sub-bundle covers the transfer (TP-1 retention).
+    pub proofs: Option<WalletProofs>,
+    pub received_ms: Ms,
+    pub received_height: u32,
+    pub order_key: B32,
+    pub state: EntryState,
+    /// Bytes of the transfer's record in a bundle (§15.1).
+    pub record_bytes: u64,
+}
+
+impl Entry {
+    pub fn class_fee(&self) -> u64 {
+        consts::BASE_FEE << self.class
+    }
+}
+
+/// The mempool. Keys are `nf_1`; `by_nf` maps either nullifier to its transfer.
+#[derive(Default)]
+pub struct Mempool {
+    pub entries: BTreeMap<Nf, Entry>,
+    pub by_nf: BTreeMap<Nf, Nf>,
+    /// Transfers a block applied, kept for the reorg cache: `(height, entry)`.
+    pub mined: BTreeMap<Nf, (u32, Entry)>,
+    /// Tombstones: `(reason, height)`.
+    pub dropped: BTreeMap<Nf, (DropReason, u32)>,
+    /// Nullifiers spent on chain since the cache horizon: nullifier -> height.
+    pub spent: BTreeMap<Nf, u32>,
+    /// Wallet proofs dropped from entries, kept for the reorg cache, oldest first.
+    pub proof_cache: VecDeque<(u32, Nf, WalletProofs)>,
+    pub proof_cache_bytes: u64,
+    pub stats: MempoolStats,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MempoolStats {
+    pub admitted: u64,
+    pub refused: u64,
+    pub replaced: u64,
+    pub expired: u64,
+    pub wallet_proofs_verified: u64,
+    pub proofs_dropped: u64,
+}
+
+/// What admission decided beyond the result, for the caller's events.
+pub struct Admitted {
+    pub result: SubmitResult,
+    pub ban: bool,
+}
+
+impl Mempool {
+    fn conflict(&self, t: &Transfer) -> Option<Nf> {
+        t.nf.iter().find_map(|n| self.by_nf.get(n).copied())
+    }
+
+    /// The fee a transfer must pay for its own weight at the relay rate (plan §7): a bundle-only
+    /// transfer weighs its bytes, a leaf transfer its bytes and both proofs.
+    fn relay_fee(cfg: &Config, route: Route, bytes: u64, proofs: u64) -> u64 {
+        let w = bytes + if route == Route::Leaf { proofs } else { 0 };
+        (cfg.relay_rate * w).div_ceil(1000)
+    }
+
+    /// Decode, route, anchor and nullifier checks shared by a submission and an announcement.
+    fn precheck(&self, cfg: &Config, chain: &ChainState, bytes: &[u8]) -> Result<(Transfer, Route, AnchorInfo), Refusal> {
+        let t = Transfer::decode(bytes).map_err(|_| Refusal::Malformed)?;
+        if t.flags() & FLAG_CANARY_ANY != 0 {
+            return Err(Refusal::WrongRoute);
+        }
+        let route = if t.flags() & FLAG_LEAFFEE != 0 { Route::Leaf } else { Route::Bundle };
+        let _ = cfg;
+        let anchor = chain.resolve(t.anchor_slot).ok_or(Refusal::AnchorWindow)?.clone();
+        if t.nf.iter().any(|n| self.spent.contains_key(n)) {
+            return Err(Refusal::Spent);
+        }
+        Ok((t, route, anchor))
+    }
+
+    /// Admission (TP-1): decode, the fee check first, the conflict rule, then both wallet proofs.
+    /// On a plain node (`node_bundle` false) the proofs are checked and not stored.
+    pub fn submit<V: ProofVerifier + DepositCheck>(&mut self, cfg: &Config, chain: &ChainState, v: &V, now: Ms, s: Submission) -> Admitted {
+        let refuse = |nf1, route, r| Admitted { result: SubmitResult { nf1, route, outcome: Admit::Refused(r) }, ban: r == Refusal::BadProof };
+        let (t, route, anchor) = match self.precheck(cfg, chain, &s.transfer) {
+            Ok(x) => x,
+            Err(r) => {
+                self.stats.refused += 1;
+                return refuse(None, None, r);
+            }
+        };
+        let nf1 = t.nf[0];
+        let (r_nf, r_route) = (Some(nf1), Some(route));
+        macro_rules! no {
+            ($r:expr) => {{
+                self.stats.refused += 1;
+                return refuse(r_nf, r_route, $r);
+            }};
+        }
+        // The record's shape: an output vector exactly with `VB`, inputs exactly for a deposit.
+        if s.vout.is_some() != (t.value_balance != 0) || s.vin.is_empty() != (t.value_balance >= 0) {
+            no!(Refusal::Malformed);
+        }
+        if s.proofs.a.len() as u64 > consts::LEAF_PROOF_MAX_A || s.proofs.b.len() as u64 > consts::LEAF_PROOF_MAX_B {
+            no!(Refusal::Malformed);
+        }
+        // The fee check comes first: fee class and weight are public.
+        let record_bytes = s.transfer.len() as u64 + s.vout.as_ref().map_or(0, |v| v.len() as u64) + s.vin.iter().map(|i| 36 + 9 + i.script_sig.len() as u64).sum::<u64>();
+        let own_weight = Self::relay_fee(cfg, route, record_bytes, s.proofs.bytes());
+        if t.fee() < own_weight {
+            no!(Refusal::FeeTooLow);
+        }
+        // The conflict rule: first seen wins; a replacement pays the old fee plus its own weight.
+        let mut replaced = None;
+        if let Some(old) = self.conflict(&t) {
+            let e = &self.entries[&old];
+            if e.transfer == t {
+                if e.state != EntryState::Announced {
+                    return Admitted { result: SubmitResult { nf1: r_nf, route: r_route, outcome: Admit::AlreadyHeld }, ban: false };
+                }
+            } else {
+                // Both nullifiers may sit in two different transfers: the bump must out-pay each.
+                let olds: Vec<Nf> = { let mut v: Vec<Nf> = t.nf.iter().filter_map(|n| self.by_nf.get(n).copied()).collect(); v.dedup(); v };
+                let old_fees: u64 = olds.iter().map(|o| self.entries[o].fee).sum();
+                if olds.len() > 1 || t.fee() < old_fees + own_weight {
+                    no!(Refusal::Conflict);
+                }
+                replaced = Some(old);
+            }
+        }
+        let vout = s.vout.clone().unwrap_or_default();
+        let (public, lpi) = statement::leaf_public(&t, &vout, &anchor, cfg.branch_id, cfg.network, chain.mode);
+        if t.value_balance < 0 && !v.deposit_ok(&t, &s.vin, &vout) {
+            no!(Refusal::Deposit);
+        }
+        // A first, then B only if A passes (the cheaper check first).
+        self.stats.wallet_proofs_verified += 1;
+        if !v.verify_wallet(System::A, &public, &lpi, &s.proofs.a) {
+            no!(Refusal::BadProof);
+        }
+        self.stats.wallet_proofs_verified += 1;
+        if !v.verify_wallet(System::B, &public, &lpi, &s.proofs.b) {
+            no!(Refusal::BadProof);
+        }
+        if let Some(old) = replaced {
+            self.remove(&old, DropReason::Replaced, chain.tip);
+            self.stats.replaced += 1;
+        }
+        let proof_hash = [statement::proof_hash(1, &s.proofs.a), statement::proof_hash(2, &s.proofs.b)];
+        let hold = cfg.node_bundle;
+        let entry = Entry {
+            nf1,
+            fee: t.fee(),
+            class: t.fee_class,
+            vout: s.vout,
+            vin: s.vin,
+            route,
+            anchor,
+            lpi,
+            proof_hash,
+            proofs: hold.then_some(s.proofs),
+            received_ms: now,
+            received_height: chain.tip,
+            order_key: statement::order_key(&cfg.order_salt, &nf1),
+            state: if hold { EntryState::Pending } else { EntryState::Announced },
+            record_bytes,
+            transfer: t,
+        };
+        self.insert(entry);
+        self.dropped.remove(&nf1);
+        self.stats.admitted += 1;
+        Admitted { result: SubmitResult { nf1: r_nf, route: r_route, outcome: Admit::Accepted { replaced } }, ban: false }
+    }
+
+    /// An announcement (TP-1): the nullifiers become known network-wide; no proof is held.
+    pub fn announce(&mut self, cfg: &Config, chain: &ChainState, now: Ms, a: Announcement) -> SubmitResult {
+        let (t, route, anchor) = match self.precheck(cfg, chain, &a.transfer) {
+            Ok(x) => x,
+            Err(r) => return SubmitResult { nf1: None, route: None, outcome: Admit::Refused(r) },
+        };
+        let nf1 = t.nf[0];
+        if let Some(old) = self.conflict(&t) {
+            let outcome = if self.entries[&old].transfer == t { Admit::AlreadyHeld } else { Admit::Refused(Refusal::Conflict) };
+            return SubmitResult { nf1: Some(nf1), route: Some(route), outcome };
+        }
+        // The public inputs need the output vector, which an announcement does not carry: `lpi` is
+        // computed when the body arrives.
+        let entry = Entry {
+            nf1,
+            fee: t.fee(),
+            class: t.fee_class,
+            vout: None,
+            vin: vec![],
+            route,
+            anchor,
+            lpi: [0u8; 32],
+            proof_hash: a.proof_hash,
+            proofs: None,
+            received_ms: now,
+            received_height: chain.tip,
+            order_key: statement::order_key(&cfg.order_salt, &nf1),
+            state: EntryState::Announced,
+            record_bytes: a.transfer.len() as u64,
+            transfer: t,
+        };
+        self.insert(entry);
+        SubmitResult { nf1: Some(nf1), route: Some(route), outcome: Admit::Accepted { replaced: None } }
+    }
+
+    fn insert(&mut self, e: Entry) {
+        if let Some(old) = self.entries.remove(&e.nf1) {
+            for n in old.transfer.nf {
+                self.by_nf.remove(&n);
+            }
+        }
+        for n in e.transfer.nf {
+            self.by_nf.insert(n, e.nf1);
+        }
+        self.entries.insert(e.nf1, e);
+    }
+
+    /// Takes a transfer out with a tombstone. Returns the entry (its node, if any, is the caller's to mark).
+    pub fn remove(&mut self, nf1: &Nf, why: DropReason, height: u32) -> Option<Entry> {
+        let e = self.entries.remove(nf1)?;
+        for n in e.transfer.nf {
+            self.by_nf.remove(&n);
+        }
+        self.dropped.insert(*nf1, (why, height));
+        Some(e)
+    }
+
+    /// A transfer is live while it is held and unapplied: what TP-4 counts.
+    pub fn is_live(&self, nf1: &Nf) -> bool {
+        self.entries.contains_key(nf1)
+    }
+
+    /// Drops an entry's wallet proofs into the reorg cache (TP-1 retention).
+    pub fn drop_proofs(&mut self, cfg: &Config, nf1: &Nf, height: u32) {
+        if let Some(p) = self.entries.get_mut(nf1).and_then(|e| e.proofs.take()) {
+            self.stats.proofs_dropped += 1;
+            self.proof_cache_bytes += p.bytes();
+            self.proof_cache.push_back((height, *nf1, p));
+            while self.proof_cache_bytes > cfg.reorg_cache_bytes {
+                let Some((_, _, old)) = self.proof_cache.pop_front() else { break };
+                self.proof_cache_bytes -= old.bytes();
+            }
+        }
+    }
+
+    /// Returns cached wallet proofs to an entry that needs them again. False if the cache let them go.
+    pub fn restore_proofs(&mut self, nf1: &Nf) -> bool {
+        let Some(e) = self.entries.get_mut(nf1) else { return false };
+        if e.proofs.is_some() {
+            return true;
+        }
+        if let Some(i) = self.proof_cache.iter().position(|x| &x.1 == nf1) {
+            let (_, _, p) = self.proof_cache.remove(i).unwrap();
+            self.proof_cache_bytes -= p.bytes();
+            e.proofs = Some(p);
+            return true;
+        }
+        false
+    }
+
+    /// A connected block: marks applied transfers mined, drops transfers whose nullifiers were
+    /// spent otherwise, expires what cannot be mined in the next block, and trims the caches.
+    /// Returns `(mined, dropped)` as `nf_1` lists.
+    pub fn connect(&mut self, cfg: &Config, chain: &ChainState, applied: &[AppliedTransfer], spent_other: &[Nf]) -> (Vec<Nf>, Vec<(Nf, DropReason)>) {
+        let h = chain.tip;
+        let (mut mined, mut dropped) = (Vec::new(), Vec::new());
+        for a in applied {
+            let hit: Vec<Nf> = { let mut v: Vec<Nf> = a.nf.iter().filter_map(|n| self.by_nf.get(n).copied()).collect(); v.dedup(); v };
+            for nf1 in hit {
+                let same = { let e = &self.entries[&nf1]; e.transfer.nf == a.nf && e.transfer.cm == a.cm };
+                if same {
+                    let e = self.entries.remove(&nf1).unwrap();
+                    for n in e.transfer.nf {
+                        self.by_nf.remove(&n);
+                    }
+                    self.mined.insert(nf1, (h, e));
+                    mined.push(nf1);
+                } else {
+                    self.remove(&nf1, DropReason::NullifierSpent, h);
+                    dropped.push((nf1, DropReason::NullifierSpent));
+                }
+            }
+            for n in a.nf {
+                self.spent.insert(n, h);
+            }
+        }
+        for n in spent_other {
+            self.spent.insert(*n, h);
+            if let Some(nf1) = self.by_nf.get(n).copied() {
+                self.remove(&nf1, DropReason::NullifierSpent, h);
+                dropped.push((nf1, DropReason::NullifierSpent));
+            }
+        }
+        let expired: Vec<Nf> = self.entries.values().filter(|e| chain.blocks_left(e.anchor.height) == 0).map(|e| e.nf1).collect();
+        for nf1 in expired {
+            self.remove(&nf1, DropReason::Expired, h);
+            self.stats.expired += 1;
+            dropped.push((nf1, DropReason::Expired));
+        }
+        let keep = h.saturating_sub(cfg.reorg_cache_blocks);
+        self.mined.retain(|_, (mh, _)| *mh >= keep);
+        self.dropped.retain(|_, (_, dh)| *dh >= keep);
+        self.spent.retain(|_, sh| *sh >= keep);
+        while self.proof_cache.front().is_some_and(|x| x.0 < keep) {
+            let (_, _, p) = self.proof_cache.pop_front().unwrap();
+            self.proof_cache_bytes -= p.bytes();
+        }
+        (mined, dropped)
+    }
+
+    /// A disconnected block at `height` (§8.4): transfers it applied return, unapplied; transfers
+    /// anchored at `height` or above are dropped. Returns `(returned, dropped)`.
+    pub fn disconnect(&mut self, height: u32) -> (Vec<Nf>, Vec<Nf>) {
+        self.spent.retain(|_, h| *h < height);
+        let back: Vec<Nf> = self.mined.iter().filter(|(_, (h, _))| *h >= height).map(|(k, _)| *k).collect();
+        let mut returned = Vec::new();
+        for nf1 in back {
+            let (_, mut e) = self.mined.remove(&nf1).unwrap();
+            if e.transfer.nf.iter().any(|n| self.by_nf.contains_key(n)) {
+                continue; // a conflicting transfer took its place meanwhile: first seen stays
+            }
+            e.state = if e.proofs.is_some() { EntryState::Pending } else { EntryState::Announced };
+            self.insert(e);
+            returned.push(nf1);
+        }
+        let lost: Vec<Nf> = self.entries.values().filter(|e| e.anchor.height >= height).map(|e| e.nf1).collect();
+        for nf1 in &lost {
+            self.remove(nf1, DropReason::AnchorLost, height.saturating_sub(1));
+        }
+        (returned, lost)
+    }
+}

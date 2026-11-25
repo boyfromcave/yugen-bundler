@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  push:
+    branches: [upgrade/yugen]
+  pull_request:
+    branches: [upgrade/yugen]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: workspace tests (release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: yugen-bundler
+      - name: Sibling repositories at PINS
+        run: yugen-bundler/scripts/deps.sh
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: yugen-bundler
+      - name: Tests
+        working-directory: yugen-bundler
+        run: cargo test --release --locked --workspace
+      - name: Conformance vectors unchanged
+        working-directory: yugen-bundler
+        run: |
+          cargo test --release --locked -p bundler-proto -p bundler-rpc --test conformance
+          git diff --exit-code -- vectors
+
+  verify:
+    name: bundler-verify (yugen-bundlerd) build and System A tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: yugen-bundler
+      - name: Sibling repositories at PINS
+        run: yugen-bundler/scripts/deps.sh
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: yugen-bundler/crates/bundler-verify
+      - name: Build
+        working-directory: yugen-bundler/crates/bundler-verify
+        run: cargo build --release --locked
+      - name: System A tests
+        working-directory: yugen-bundler/crates/bundler-verify
+        run: cargo test --release --locked --test system_a -- --test-threads=1

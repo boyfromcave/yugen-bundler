@@ -1,0 +1,82 @@
+// Wallet calls of the Yugen bundler, as lightwalletd serves them (docs/contract.md §2.4).
+// lightwalletd forwards each call to its node's JSON-RPC (`submittransfer`, `gettransferstatus`)
+// and never bundles. Proof bytes travel as raw bytes here (no hex), so a message is at most
+// 2 x PROOF_BYTES_MAX + TRANSFER_BYTES_MAX = 3,770,016 bytes; the server's receive limit must
+// be at least 4 MiB (design-transfer-pipeline §2.3).
+syntax = "proto3";
+package yugen.bundler.wallet.v1;
+
+service BundlerWallet {
+  rpc SubmitTransfer(SubmitTransferRequest) returns (SubmitTransferReply);
+  rpc GetTransferStatus(TransferStatusRequest) returns (TransferStatusReply);
+}
+
+message LeafTransfer {
+  bytes tx = 1;                 // leaf transaction (LEAFFEE), consensus serialization
+}
+
+message BundleTransfer {
+  bytes transfer = 1;           // spec §7.1 encoding, 232 bytes or more
+  bytes proof_a = 2;            // wallet proof, System A
+  bytes proof_b = 3;            // wallet proof, System B
+}
+
+message SubmitTransferRequest {
+  oneof route {
+    LeafTransfer leaf = 1;
+    BundleTransfer bundle = 2;
+  }
+}
+
+enum Route {
+  ROUTE_UNSPECIFIED = 0;
+  ROUTE_LEAF = 1;
+  ROUTE_BUNDLE = 2;
+}
+
+// Mirrors bundler-proto TransferRefusal; the JSON names are kebab-case of these.
+enum TransferRefusal {
+  REFUSAL_NONE = 0;
+  REFUSAL_MALFORMED = 1;
+  REFUSAL_WRONG_ROUTE = 2;
+  REFUSAL_FEE_TOO_LOW = 3;
+  REFUSAL_ANCHOR_WINDOW = 4;
+  REFUSAL_SPENT = 5;
+  REFUSAL_CONFLICT = 6;
+  REFUSAL_BAD_PROOF = 7;
+  REFUSAL_DUPLICATE = 8;
+  REFUSAL_BUSY = 9;
+}
+
+message SubmitTransferReply {
+  bytes nf1 = 1;                // 32 bytes, the key of every later query
+  Route route = 2;
+  bool accepted = 3;
+  TransferRefusal reason = 4;
+}
+
+message TransferStatusRequest {
+  bytes nf1 = 1;                // 32 bytes
+}
+
+enum DropReason {
+  DROP_NONE = 0;
+  DROP_EXPIRED = 1;
+  DROP_CONFLICT_MINED = 2;
+  DROP_EVICTED = 3;
+  DROP_REORG = 4;
+}
+
+message TransferStatusReply {
+  enum Status {
+    STATUS_UNKNOWN = 0;
+    STATUS_PENDING = 1;
+    STATUS_IN_BUNDLE_CANDIDATE = 2;
+    STATUS_MINED = 3;
+    STATUS_DROPPED = 4;
+  }
+  Status status = 1;
+  uint32 height = 2;            // STATUS_MINED
+  bytes txid = 3;               // STATUS_MINED, 32 bytes
+  DropReason reason = 4;        // STATUS_DROPPED
+}

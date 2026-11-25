@@ -1,0 +1,14 @@
+[package]
+name = "bundler-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Seeded discrete-event simulation of the Yugen bundler: wallets, Poisson blocks, pools, miners with measured task times, competing blocks. Mock proofs."
+
+[dependencies]
+bundler-core = { path = "../bundler-core" }
+yugen-ref = { path = "../../../yugen-spec/yugen-ref", default-features = false }
+
+[profile.release]
+debug = false

@@ -1,0 +1,304 @@
+//! JSON-RPC over HTTP for the bundler contract (docs/contract.md §1). One request per HTTP POST;
+//! JSON-RPC 2.0 replies to a `"jsonrpc": "2.0"` request, the node's 1.0 shape (`result`, `error`,
+//! `id`) otherwise, so a client written for the node's RPC works unchanged.
+//! HTTP is `tiny_http` (decision BR-1). Each request runs on its own thread, so a
+//! long-poll holds only its own thread; `max_inflight` bounds them.
+
+pub mod mock;
+
+use bundler_proto::{codes, limits, ApiError, BundlerApi, Hash32, SubmitTransfer, SubmitWork, TaskKind, TemplateRequest};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub body_max: usize,
+    pub longpoll_max: Duration,
+    pub max_inflight: usize,
+    /// `user:password` for HTTP basic auth; `None` accepts every caller (tests, local sockets).
+    pub auth: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            body_max: limits::RPC_BODY_MAX,
+            longpoll_max: Duration::from_millis(limits::LONGPOLL_MAX_MS),
+            max_inflight: 64,
+            auth: None,
+        }
+    }
+}
+
+pub struct Handle {
+    server: Arc<tiny_http::Server>,
+    addr: SocketAddr,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Handle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+    /// Stop accepting; requests in flight finish on their own threads.
+    pub fn shutdown(mut self) {
+        self.server.unblock();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.server.unblock();
+    }
+}
+
+pub fn serve(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Result<Handle> {
+    let server = Arc::new(tiny_http::Server::http(bind).map_err(|e| std::io::Error::other(e.to_string()))?);
+    let addr = server.server_addr().to_ip().ok_or_else(|| std::io::Error::other("not an IP socket"))?;
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let cfg = Arc::new(cfg);
+    let s = server.clone();
+    let thread = std::thread::spawn(move || {
+        for req in s.incoming_requests() {
+            if inflight.fetch_add(1, Ordering::SeqCst) >= cfg.max_inflight {
+                inflight.fetch_sub(1, Ordering::SeqCst);
+                let _ = req.respond(tiny_http::Response::from_string("busy").with_status_code(503));
+                continue;
+            }
+            let (api, cfg, inflight) = (api.clone(), cfg.clone(), inflight.clone());
+            std::thread::spawn(move || {
+                handle(req, &*api, &cfg);
+                inflight.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    Ok(Handle { server, addr, thread: Some(thread) })
+}
+
+fn respond(req: tiny_http::Request, status: u16, body: Value) {
+    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+    let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(status).with_header(header));
+}
+
+fn envelope(v2: bool, id: Value, r: Result<Value, ApiError>) -> Value {
+    match (v2, r) {
+        (true, Ok(v)) => json!({"jsonrpc": "2.0", "result": v, "id": id}),
+        (true, Err(e)) => json!({"jsonrpc": "2.0", "error": {"code": e.code, "message": e.message}, "id": id}),
+        (false, Ok(v)) => json!({"result": v, "error": null, "id": id}),
+        (false, Err(e)) => json!({"result": null, "error": {"code": e.code, "message": e.message}, "id": id}),
+    }
+}
+
+fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config) {
+    if *req.method() != tiny_http::Method::Post {
+        return respond(req, 405, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "POST only"))));
+    }
+    if let Some(auth) = &cfg.auth {
+        let want = format!("Basic {}", base64(auth.as_bytes()));
+        let ok = req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == want);
+        if !ok {
+            return respond(req, 401, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "unauthorized"))));
+        }
+    }
+    if req.body_length().is_some_and(|n| n > cfg.body_max) {
+        return respond(req, 413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
+    }
+    let mut body = Vec::new();
+    let read = req.as_reader().take(cfg.body_max as u64 + 1).read_to_end(&mut body);
+    if read.is_err() {
+        return respond(req, 400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, "read error"))));
+    }
+    if body.len() > cfg.body_max {
+        return respond(req, 413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
+    }
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return respond(req, 400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, e.to_string())))),
+    };
+    let Value::Object(obj) = &msg else {
+        return respond(req, 400, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "one request object per call; no batches"))));
+    };
+    let v2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = obj.get("params").cloned().unwrap_or(Value::Array(vec![]));
+    let result = dispatch(api, cfg, method, params);
+    let status = match &result {
+        Err(e) if !v2 && e.code == codes::METHOD_NOT_FOUND => 404,
+        Err(_) if !v2 => 500,
+        _ => 200,
+    };
+    respond(req, status, envelope(v2, id, result));
+}
+
+fn bad(m: impl Into<String>) -> ApiError {
+    ApiError::new(codes::INVALID_PARAMS, m)
+}
+
+fn from<T: DeserializeOwned>(v: Value, what: &str) -> Result<T, ApiError> {
+    serde_json::from_value(v).map_err(|e| bad(format!("{what}: {e}")))
+}
+
+/// Positional `[x]` or the object itself.
+fn single(params: Value) -> Value {
+    match params {
+        Value::Array(mut a) if a.len() == 1 => a.pop().unwrap(),
+        p => p,
+    }
+}
+
+/// A single string argument, positional or named `key`.
+fn string_arg(params: Value, key: &str) -> Result<String, ApiError> {
+    match single(params) {
+        Value::String(s) => Ok(s),
+        Value::Object(o) => o.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad(format!("missing {key}"))),
+        _ => Err(bad(format!("expected {key}"))),
+    }
+}
+
+fn to_value<T: serde::Serialize>(v: T) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(|e| ApiError::new(codes::INTERNAL, e.to_string()))
+}
+
+pub fn template_request(params: Value) -> Result<TemplateRequest, ApiError> {
+    match params {
+        Value::Object(_) => from(params, "getbundletemplate"),
+        Value::Array(a) => {
+            let mut req = TemplateRequest {
+                payout: from(a.first().cloned().ok_or_else(|| bad("missing payout"))?, "payout")?,
+                ..Default::default()
+            };
+            if let Some(k) = a.get(1).filter(|v| !v.is_null()) {
+                req.kinds = Some(from::<Vec<TaskKind>>(k.clone(), "kinds")?);
+            }
+            if let Some(m) = a.get(2).filter(|v| !v.is_null()) {
+                req.max_level = Some(from(m.clone(), "max_level")?);
+            }
+            if let Some(Value::Object(o)) = a.get(3) {
+                req.longpollid = o.get("longpollid").and_then(Value::as_str).map(str::to_string);
+                req.max_tasks = o.get("max_tasks").and_then(Value::as_u64).map(|n| n as u32);
+                let slot = |k: &str| -> Result<Option<u8>, ApiError> {
+                    o.get(k).filter(|v| !v.is_null()).map(|v| v.as_u64().filter(|n| (1..=255).contains(n)).map(|n| n as u8).ok_or_else(|| bad(format!("{k}: 1 to 255")))).transpose()
+                };
+                (req.slots, req.slots_a, req.slots_b) = (slot("slots")?, slot("slots_a")?, slot("slots_b")?);
+                req.system_a = o.get("system_a").and_then(Value::as_bool);
+                req.system_b = o.get("system_b").and_then(Value::as_bool);
+            }
+            if a.len() > 4 {
+                return Err(bad("too many parameters"));
+            }
+            Ok(req)
+        }
+        _ => Err(bad("expected [payout, kinds, max_level, options] or an object")),
+    }
+}
+
+pub fn dispatch(api: &dyn BundlerApi, cfg: &Config, method: &str, params: Value) -> Result<Value, ApiError> {
+    match method {
+        "submittransfer" => {
+            let req: SubmitTransfer = from(single(params), "submittransfer")?;
+            check_transfer(&req)?;
+            to_value(api.submit_transfer(req)?)
+        }
+        "gettransferstatus" => {
+            let s = string_arg(params, "nf1")?;
+            let nf1 = Hash32::parse(&s).ok_or_else(|| bad("nf1: expected 32 bytes of hex"))?;
+            to_value(api.transfer_status(&nf1)?)
+        }
+        "getbundletemplate" => {
+            let req = template_request(params)?;
+            if let Some(id) = &req.longpollid {
+                if *id == api.longpoll_id() {
+                    api.wait_tasks(id, cfg.longpoll_max);
+                }
+            }
+            to_value(api.bundle_template(&req)?)
+        }
+        "submitbundlework" => {
+            let p = match params {
+                Value::Array(a) if a.len() > 1 => {
+                    return Err(bad("submitbundlework takes one proof per call: [{task_id, proof | proof_url, ...}] (O-6)"))
+                }
+                p => single(p),
+            };
+            let req: SubmitWork = from(p, "submitbundlework")?;
+            match (&req.proof, &req.proof_url, &req.proof_sha256) {
+                (Some(p), None, _) => {
+                    if p.0.len() > limits::PROOF_BYTES_MAX {
+                        return Err(bad("proof longer than PROOF_BYTES_MAX"));
+                    }
+                }
+                (None, Some(_), Some(_)) => {}
+                (None, Some(_), None) => return Err(bad("proof_url needs proof_sha256")),
+                _ => return Err(bad("exactly one of proof and proof_url")),
+            }
+            to_value(api.submit_work(req)?)
+        }
+        "getbundleinputs" => to_value(api.bundle_inputs(&string_arg(params, "task_id")?)?),
+        "getbundlecandidate" => to_value(api.candidate_bundle()?),
+        "getbundlecandidates" => {
+            let max = match single(params) {
+                Value::Null => 16,
+                v => v.as_u64().ok_or_else(|| bad("expected [max]"))? as usize,
+            };
+            to_value(api.candidate_bundles(max.min(256))?)
+        }
+        "getbundlenotices" => {
+            let (payout, after) = match single(params) {
+                Value::Object(o) => (o.get("payout").cloned(), o.get("after").cloned()),
+                Value::Array(a) if a.len() == 2 => (a.first().cloned(), a.get(1).cloned()),
+                Value::String(s) => (Some(Value::String(s)), None),
+                _ => return Err(bad("expected [payout, after] or {payout, after}")),
+            };
+            let payout: bundler_proto::Bytes = from(payout.ok_or_else(|| bad("missing payout"))?, "payout")?;
+            let after = after.map_or(Ok(0), |v| v.as_u64().ok_or_else(|| bad("after: an integer")))?;
+            to_value(api.notices(&payout, after)?)
+        }
+        "leavebundlework" => {
+            let payout: bundler_proto::Bytes = from(Value::String(string_arg(params, "payout")?), "payout")?;
+            to_value(api.leave(&payout)?)
+        }
+        _ => Err(ApiError::new(codes::METHOD_NOT_FOUND, format!("unknown method {method}"))),
+    }
+}
+
+fn check_transfer(req: &SubmitTransfer) -> Result<(), ApiError> {
+    match req {
+        SubmitTransfer::Leaf { tx } if tx.0.is_empty() => Err(bad("empty tx")),
+        SubmitTransfer::Bundle { transfer, proof_a, proof_b } => {
+            if transfer.0.len() < limits::TRANSFER_BYTES_MIN || transfer.0.len() > limits::TRANSFER_BYTES_MAX {
+                return Err(bad("transfer length out of range"));
+            }
+            if proof_a.0.is_empty() || proof_b.0.is_empty() || proof_a.0.len() > limits::PROOF_BYTES_MAX || proof_b.0.len() > limits::PROOF_BYTES_MAX {
+                return Err(bad("proof length out of range"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}

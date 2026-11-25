@@ -1,0 +1,24 @@
+[package]
+name = "bundler-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Yugen bundler core: mempool, assembler, task DAG, liveness, close and ship (plan step 0.17)"
+
+[dependencies]
+# The specification's reference crate (0.5.0). Verify-only: the `sign` feature is not needed.
+yugen-ref = { path = "../../../yugen-spec/yugen-ref", default-features = false }
+
+# The wire contract (docs/contract.md): `api` implements its `BundlerApi` trait over the core.
+bundler-proto = { path = "../bundler-proto" }
+sha2 = "0.10"
+
+[features]
+# A stub for in-process System A and System B verifiers; the real ones are in crates/bundler-verify.
+# The default build is mock-only.
+real-verifier = []
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"

@@ -1,0 +1,29 @@
+[package]
+name = "bundler-verify"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "The real node-proof verifiers behind bundler-core's ProofVerifier (decision C-29)."
+
+# Its own workspace: the provers' dependency trees stay out of the core's build and tests.
+[workspace]
+
+[dependencies]
+bundler-core = { path = "../bundler-core" }
+# The sidecar daemon (src/bin/yugen-bundlerd.rs, decision C-32).
+bundler-node = { path = "../bundler-node" }
+bundler-rpc = { path = "../bundler-rpc" }
+yugen-ref = { path = "../../../yugen-spec/yugen-ref", default-features = false }
+# System A from the sibling checkout of yugen-proof-a at the revision in PINS (scripts/deps.sh).
+yugen-proof-a = { path = "../../../yugen-proof-a" }
+isa_e2 = { path = "../../../yugen-proof-a/vendor/leanMultisig/crates/e2/isa" }
+verifier_e2 = { path = "../../../yugen-proof-a/vendor/leanMultisig/crates/e2/verifier" }
+stable_lean_vm_core_e2 = { path = "../../../yugen-proof-a/vendor/leanMultisig/crates/e2/lean_vm_core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 3

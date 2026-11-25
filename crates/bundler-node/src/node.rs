@@ -1,0 +1,134 @@
+//! What the sidecar needs from `ycashd` (the node interface, section "B: bundler sidecar").
+
+use crate::rpc::{Client, RpcError};
+use bundler_core::B32;
+use bundler_proto::CandidateBundle;
+use serde_json::{json, Value};
+use yugen_ref::transfer::Transfer;
+
+/// A block as `yugen_getblockdata` reports it.
+#[derive(Clone, Debug)]
+pub struct NodeBlock {
+    pub height: u32,
+    /// Internal byte order (the order the transfer hash binds; the RPC prints it reversed).
+    pub hash: B32,
+    pub root_after: [u8; 48],
+    pub transfers: Vec<Transfer>,
+    /// `bstmt` of every bundle the block holds (proposed field `bundles`; empty while absent).
+    pub bundles: Vec<B32>,
+    /// The exit registry root after the block (`reg_root`); `None` while the node does not report it,
+    /// read then as the empty registry's root (what the node's own leaf checks use, ycash6 `RegRoot()`).
+    pub reg_root: Option<[u8; 48]>,
+}
+
+/// The node's answer to `submitbundle`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleReply {
+    pub accepted: bool,
+    pub txid: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub trait NodeRpc {
+    /// `(tip height, Yugen active for the next block)` from `yugen_getinfo`.
+    fn info(&self) -> Result<(u32, bool), RpcError>;
+    fn block(&self, height: u32) -> Result<NodeBlock, RpcError>;
+    /// `getrawmempool` (txids, RPC order hex).
+    fn mempool(&self) -> Result<Vec<String>, RpcError>;
+    /// `getrawtransaction <txid> 0`; `None` when it left the mempool meanwhile.
+    fn raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>, RpcError>;
+    /// `submitbundle {"tx", "proofs": [A, B]}` (the node interface, "N: M2", ycash6 `3c5c5736c`).
+    fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError>;
+}
+
+pub struct Ycashd(pub Client);
+
+fn hexv<const N: usize>(v: &Value) -> Option<[u8; N]> {
+    hex::decode(v.as_str()?).ok()?.try_into().ok()
+}
+
+fn bad(m: &str) -> RpcError {
+    RpcError::Http(format!("unexpected reply: {m}"))
+}
+
+impl NodeRpc for Ycashd {
+    fn info(&self) -> Result<(u32, bool), RpcError> {
+        let v = self.0.call("yugen_getinfo", json!([]))?;
+        Ok((v["tip_height"].as_u64().ok_or_else(|| bad("tip_height"))? as u32, v["active"].as_bool().unwrap_or(false)))
+    }
+
+    fn block(&self, height: u32) -> Result<NodeBlock, RpcError> {
+        let v = self.0.call("yugen_getblockdata", json!([height]))?;
+        let mut hash: B32 = hexv(&v["hash"]).ok_or_else(|| bad("hash"))?;
+        hash.reverse();
+        let root_after = hexv(&v["root_after"]).unwrap_or([0; 48]);
+        let mut transfers = vec![];
+        for t in v["transfers"].as_array().into_iter().flatten() {
+            let b = hex::decode(t["transfer"].as_str().unwrap_or("")).map_err(|_| bad("transfer"))?;
+            transfers.push(Transfer::decode(&b).map_err(|_| bad("transfer"))?);
+        }
+        // B-RPC-2 lists each bundle as an object with its `stmt`; a bare hex string is read too.
+        let bundles = v["bundles"].as_array().into_iter().flatten().filter_map(|b| hexv::<32>(b).or_else(|| hexv::<32>(&b["stmt"]))).collect();
+        let reg_root = hexv(&v["reg_root"]);
+        Ok(NodeBlock { height, hash, root_after, transfers, bundles, reg_root })
+    }
+
+    fn mempool(&self) -> Result<Vec<String>, RpcError> {
+        let v = self.0.call("getrawmempool", json!([]))?;
+        Ok(v.as_array().ok_or_else(|| bad("getrawmempool"))?.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+    }
+
+    fn raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>, RpcError> {
+        match self.0.call("getrawtransaction", json!([txid, 0])) {
+            Ok(v) => Ok(v.as_str().and_then(|s| hex::decode(s).ok())),
+            // -5: no such transaction (mined or evicted since getrawmempool).
+            Err(RpcError::Node(-5, _)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {
+        let tx = crate::tx::build(&b.tx.0, &[], &[]);
+        // The node counts words, the job wire counts bytes (and may carry a magic).
+        let pb = bundler_core::b2proc::submit_form(&b.proof_b.0);
+        // The node checks both proofs (b2verify) before it answers: a ~2 MB body on a loaded node.
+        let c = Client { timeout: self.0.timeout.max(SUBMIT_BUNDLE_TIMEOUT), ..self.0.clone() };
+        submit_reply(c.call("submitbundle", json!([{"tx": hex::encode(tx), "proofs": [hex::encode(&b.proof_a.0), hex::encode(&pb)]}])))
+    }
+}
+
+/// Read/write timeout for `submitbundle` (900 s): the node runs the full System B check on a ~2 MB
+/// body before replying; a short timeout (EAGAIN) made the bundler retry a bundle already accepted.
+pub const SUBMIT_BUNDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// The node's answer to `submitbundle`. "transaction already in the mempool" (-27) is raised only
+/// for the same transaction hash (ycash6 `rpc/yugen.cpp`, `mempool.exists(tx.GetHash())`), i.e. a
+/// retry of a submission the node accepted: counted as accepted.
+pub fn submit_reply(r: Result<Value, RpcError>) -> Result<BundleReply, RpcError> {
+    match r {
+        Ok(v) => Ok(BundleReply { accepted: true, txid: v["txid"].as_str().map(String::from), reason: None }),
+        Err(RpcError::Node(-27, m)) if m.contains("already in the mempool") => {
+            eprintln!("submitbundle: {m} (an earlier attempt was accepted); counted as accepted");
+            Ok(BundleReply { accepted: true, txid: None, reason: Some(m) })
+        }
+        // A refusal is the node's answer (settles the root); transport errors retry.
+        Err(RpcError::Node(_, m)) => Ok(BundleReply { accepted: false, txid: None, reason: Some(m) }),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+
+    #[test]
+    fn already_in_mempool_is_accepted_and_timeout_fits_large_bodies() {
+        let r = submit_reply(Err(RpcError::Node(-27, "transaction already in the mempool".into()))).unwrap();
+        assert!(r.accepted);
+        let r = submit_reply(Err(RpcError::Node(18, "bad-yugen-nullifier-in-mempool".into()))).unwrap();
+        assert!(!r.accepted);
+        assert!(submit_reply(Err(RpcError::Io("Resource temporarily unavailable (os error 35)".into()))).is_err());
+        assert!(submit_reply(Ok(json!({"txid": "ab"}))).unwrap().accepted);
+        assert!(SUBMIT_BUNDLE_TIMEOUT.as_secs() >= 600);
+    }
+}

@@ -1,0 +1,182 @@
+//! One step of the sidecar loop (decision C-32). The owner calls [`Sidecar::step`] on a timer (and
+//! on ZMQ `hashblock` when wired); every step is idempotent.
+
+use crate::node::{NodeRpc, NodeBlock};
+use crate::rpc::RpcError;
+use crate::tx::{self, TxError};
+use bundler_core::api::{candidate_to_wire, CoreApi};
+use bundler_core::chain::{AppliedTransfer, BlockInfo};
+use bundler_core::{Candidate, DepositCheck, ProofVerifier, Source, B32};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Bundles delivered to the node per block at most (ruling 4: several a block).
+    pub per_block_max: usize,
+    /// Blocks below the tip read at start for the anchor window (§8: 96 + margin).
+    pub seed_blocks: u32,
+    /// Yugen's activation height: the node keeps no Yugen state below it, so seeding starts no lower.
+    pub activation_height: u32,
+    /// A root is delivered only when it carries at least this many transfers (default 1: any proven
+    /// root). The M2 walk sets the pooled count, so a sub proven before its sibling is not delivered
+    /// alone and the merge of the two is (one lone miner proves the subs one after another).
+    pub min_transfers: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { per_block_max: 4, seed_blocks: 130, activation_height: yugen_ref::params::ACTIVATION_HEIGHT, min_transfers: 1 }
+    }
+}
+
+/// The source tag of transfers taken from the node's mempool.
+pub const FROM_NODE: Source = Source(1);
+
+/// What one step did.
+#[derive(Debug, Default, Clone)]
+pub struct Step {
+    pub connected: Vec<u32>,
+    pub disconnected: Vec<u32>,
+    /// Leaf transfers handed to the core (accepted or not), by txid.
+    /// Leaf transfers handed to the core: txid and the core's answer (`None`: not a valid Yugen
+    /// transaction).
+    pub absorbed: Vec<(String, Option<bundler_core::Admit>)>,
+    pub delivered: Vec<(B32, Result<crate::node::BundleReply, String>)>,
+}
+
+/// The final check on a root before it leaves (System B `b2verify root`, decision C-31).
+pub type RootCheck = Box<dyn Fn(&Candidate) -> bool + Send + Sync>;
+
+pub struct Sidecar<N, V> {
+    pub node: N,
+    pub api: Arc<CoreApi<V>>,
+    pub cfg: Config,
+    pub root_check: Option<RootCheck>,
+    /// Height to block hash of the blocks the core has.
+    chain: BTreeMap<u32, B32>,
+    seen: BTreeSet<String>,
+    /// Roots handed to the node, with the tip they were handed at.
+    delivered: BTreeMap<B32, u32>,
+}
+
+/// The root of the empty exit registry (`yugen_ref::registry::Registry::default().root()`).
+pub fn empty_reg_root() -> [u8; 48] {
+    yugen_ref::registry::Registry::default().root()
+}
+
+/// The core's view of a node block.
+pub fn info_of(b: &NodeBlock) -> BlockInfo {
+    BlockInfo {
+        height: b.height,
+        hash: b.hash,
+        anchor_root: b.root_after,
+        // Not reported by the node yet: the empty exit registry's root (addendum §3.1), as the node's
+        // leaf checks bind it (ycash6 `RegRoot()`), never zero bytes (M2 devnet: wallet B leaves failed).
+        reg_root: b.reg_root.unwrap_or_else(empty_reg_root),
+        auth_mode: 0,
+        applied: b.transfers.iter().map(|t| AppliedTransfer { nf: t.nf, cm: t.cm }).collect(),
+        spent_other: vec![],
+        bundles: b.bundles.clone(),
+    }
+}
+
+impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V> {
+    pub fn new(node: N, api: Arc<CoreApi<V>>, cfg: Config) -> Self {
+        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new() }
+    }
+
+    pub fn tip(&self) -> Option<u32> {
+        self.chain.keys().next_back().copied()
+    }
+
+    pub fn step(&mut self) -> Result<Step, RpcError> {
+        let mut st = Step::default();
+        self.follow(&mut st)?;
+        self.absorb(&mut st)?;
+        self.api.tick();
+        self.api.pump();
+        self.deliver(&mut st)?;
+        Ok(st)
+    }
+
+    fn follow(&mut self, st: &mut Step) -> Result<(), RpcError> {
+        let (tip, _) = self.node.info()?;
+        if self.chain.is_empty() {
+            for h in tip.saturating_sub(self.cfg.seed_blocks).max(self.cfg.activation_height)..=tip {
+                let b = self.node.block(h)?;
+                self.api.with(|core, _| core.seed_block(&info_of(&b)));
+                self.chain.insert(h, b.hash);
+            }
+            return Ok(());
+        }
+        // Back off over a reorganisation: drop our blocks whose hash the node no longer has.
+        while let Some((&h, &hash)) = self.chain.iter().next_back() {
+            if h <= tip && self.node.block(h)?.hash == hash {
+                break;
+            }
+            self.api.with(|core, now| core.block_disconnected(now, h));
+            self.chain.remove(&h);
+            st.disconnected.push(h);
+        }
+        let from = self.tip().map_or(0, |t| t + 1);
+        for h in from..=tip {
+            let b = self.node.block(h)?;
+            self.api.with(|core, now| core.block_connected(now, &info_of(&b)));
+            self.chain.insert(h, b.hash);
+            st.connected.push(h);
+        }
+        while self.chain.len() > self.cfg.seed_blocks as usize + 32 {
+            self.chain.pop_first();
+        }
+        Ok(())
+    }
+
+    fn absorb(&mut self, st: &mut Step) -> Result<(), RpcError> {
+        let pool: BTreeSet<String> = self.node.mempool()?.into_iter().collect();
+        self.seen.retain(|t| pool.contains(t));
+        for txid in pool {
+            if self.seen.contains(&txid) {
+                continue;
+            }
+            let Some(raw) = self.node.raw_tx(&txid)? else { continue };
+            self.seen.insert(txid.clone());
+            match tx::parse(&raw) {
+                Err(TxError::NotYugen) => {}
+                Err(_) => st.absorbed.push((txid, None)),
+                Ok(leaf) => {
+                    // The node verified both wallet proofs before admitting the transaction
+                    // (N-VERIFY); the core checks them again with its own wallet verifier.
+                    let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
+                    st.absorbed.push((txid, Some(r.outcome)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, st: &mut Step) -> Result<(), RpcError> {
+        let tip = self.tip().unwrap_or(0);
+        let this_block = self.delivered.values().filter(|&&h| h == tip).count();
+        let room = self.cfg.per_block_max.saturating_sub(this_block);
+        let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers).take(room).collect();
+        for c in fresh {
+            if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
+                // Marked so it is not retried; its transfers stay in the core for another tree.
+                self.delivered.insert(c.root, tip);
+                st.delivered.push((c.root, Err("root check failed".into())));
+                continue;
+            }
+            let root = c.root;
+            let r = self.node.submit_bundle(&candidate_to_wire(c));
+            // Any answer settles it (a refused root is not offered again); a transport error retries.
+            if r.is_ok() {
+                self.delivered.insert(root, tip);
+            }
+            st.delivered.push((root, r.map_err(|e| format!("{e:?}"))));
+        }
+        // Forget roots far behind the tip.
+        self.delivered.retain(|_, h| *h + self.cfg.seed_blocks >= tip);
+        Ok(())
+    }
+}

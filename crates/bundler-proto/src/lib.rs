@@ -1,0 +1,70 @@
+//! Wire contract of the Yugen bundler (docs/contract.md): the wallet calls (TP-2), the miner calls
+//! (TP-3), the candidate bundle in the block template (TP-5, TP-6), the P2P messages (TP-1,
+//! spec 0.5.0 Appendix B), and the [`BundlerApi`] trait the RPC server calls and `bundler-core`
+//! implements.
+
+pub mod bnode;
+pub mod p2p;
+pub mod template;
+pub mod wallet;
+
+// The miner task protocol lives in its own crate (docs/task-protocol.md); its modules are
+// re-exported under their old paths.
+pub use yugen_task_proto::{codes, hex, limits, miner};
+pub use hex::{Bytes, Hash32};
+pub use miner::*;
+pub use p2p::{BnInvEntry, P2pMessage, TransferAnnounce, WireError};
+pub use template::*;
+pub use wallet::*;
+
+use std::time::Duration;
+
+/// A call that failed for a reason other than a refusal the reply types carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// What the RPC server needs from the bundler. Every method is synchronous and must not block for
+/// long, except [`BundlerApi::wait_tasks`], which the server calls on its own thread.
+pub trait BundlerApi: Send + Sync + 'static {
+    fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError>;
+    fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError>;
+    /// Lease up to `max_tasks` ready tasks to `payout`, written for it.
+    fn bundle_template(&self, req: &TemplateRequest) -> Result<BundleTemplate, ApiError>;
+    /// The current long-poll id of the ready-task set.
+    fn longpoll_id(&self) -> String;
+    /// Block until the long-poll id differs from `id` or `timeout` passes. Returns whether it
+    /// changed.
+    fn wait_tasks(&self, id: &str, timeout: Duration) -> bool;
+    fn submit_work(&self, req: SubmitWork) -> Result<SubmitWorkReply, ApiError>;
+    fn bundle_inputs(&self, task_id: &str) -> Result<BundleInputs, ApiError>;
+    /// The candidate bundle for the block template, if any node is proven.
+    fn candidate_bundle(&self) -> Result<Option<CandidateBundle>, ApiError>;
+    /// Up to `max` disjoint candidate bundles for one block (several bundles a block, lead
+    /// architect's ruling 4). The default is the single candidate.
+    fn candidate_bundles(&self, max: usize) -> Result<Vec<CandidateBundle>, ApiError> {
+        Ok(self.candidate_bundle()?.into_iter().take(max).collect())
+    }
+    /// Notices after `after` for the miner known by `payout` (withdrawn, expired, records; C-28).
+    fn notices(&self, payout: &Bytes, after: u64) -> Result<BundleNotices, ApiError> {
+        let _ = (payout, after);
+        Err(ApiError::new(codes::METHOD_NOT_FOUND, "getbundlenotices: not served"))
+    }
+    /// The miner known by `payout` leaves: its leases are released at once (autoscaling). Returns
+    /// whether such a miner was registered.
+    fn leave(&self, payout: &Bytes) -> Result<bool, ApiError> {
+        let _ = payout;
+        Err(ApiError::new(codes::METHOD_NOT_FOUND, "leavebundlework: not served"))
+    }
+}
+
+#[cfg(test)]
+mod tests;

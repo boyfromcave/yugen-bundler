@@ -1,0 +1,229 @@
+# The Yugen miner task protocol
+
+Version 1 (contract revision 4, specification 0.5.1 tree rules). Status: open specification.
+Licence: MIT, as the rest of this repository.
+
+This document specifies how a **prover** (a miner, or a pool's relay acting for its miners) obtains
+proving tasks from a **bundler** (the service beside a Yugen node that assembles bundle trees),
+returns proofs, and learns when a task it holds has changed. Anyone may write a prover against it;
+nothing in it depends on a particular prover implementation.
+
+The key words MUST, MUST NOT, SHOULD and MAY are to be read as in RFC 2119.
+
+The Rust types of every message are the crate `yugen-task-proto` (`crates/yugen-task-proto`), which
+depends on `serde` only. The conformance vectors are `vectors/protocol.json` and
+`vectors/rpc-params.json` (section 7). Where this document and the vectors disagree, the vectors
+are normative for encodings and this document for behaviour. The wallet, block-template and P2P
+sides of the bundler are in `docs/contract.md`.
+
+## 1. Model
+
+A bundle is a tree. Its leaves are users' transfers; each inner **node** has 1 to 4 inputs (leaves
+for a sub-bundle at depth 0, proven children for a merge) and is proven by two proof systems
+(specification §15.2):
+
+| Task kind | Proof | Per node |
+|---|---|---|
+| `a_job` | one System A proof of the node | 1 |
+| `b_internal` | one System B 2-to-1 proof over half the inputs (`half` 0: inputs 1-2, 1: inputs 3-4) | 1 for 1 or 2 inputs, 2 for 3 or 4 |
+| `b_top` | the System B proof joining the node's Internal proofs | 1 |
+
+One task is one proof. Every proof has its own payout record in the node's record list, in a slot
+`a`, `i1`, `i2` or `t`. The `a_job` and `b_top` of a node form a **pair**: they share one record
+list, are announced together once every `b_internal` of the node has verified (or, under early A,
+once the Internals are issued), and a reissue of either voids the other.
+
+Lifecycle of a task held by a prover:
+
+```text
+ leased (getbundletemplate) --prove--> submitted (submitbundlework) --> accepted | refused(reason)
+    |                                                                         
+    +-- notice "records"   : the four record cells are now known (b_internal only); keep proving
+    +-- notice "expired"   : the lease ran out; the task may go to another prover; a proof that
+    |                        verifies first still counts
+    +-- notice "withdrawn" : stop; a proof will be refused Expired
+```
+
+A new block cancels nothing by itself. A task ends only when its node is dead (a conflicting
+transfer was mined) or its anchors leave the window; a submit then gets `Dead`.
+
+## 2. Transport
+
+### 2.1 Envelope
+
+JSON-RPC over HTTP POST, one request object per call (a batch is refused with `-32600`).
+
+- A request with `"jsonrpc": "2.0"` gets a JSON-RPC 2.0 reply (`jsonrpc`, `result` or `error`,
+  `id`), HTTP 200.
+- Any other request (JSON-RPC 1.0, with or without `"jsonrpc": "1.0"`) gets the node RPC's 1.0
+  shape (`result`, `error`, `id`): HTTP 500 on error, 404 on an unknown method.
+- Parameters are positional (in the order listed below) or one named object.
+
+### 2.2 Authentication
+
+HTTP basic auth, as the node's RPC (cookie or `rpcuser`/`rpcpassword`). Without it: HTTP 401.
+
+### 2.3 Errors and limits
+
+| Code | Meaning |
+|---|---|
+| `-32700` / `-32600` / `-32601` / `-32602` / `-32603` | parse / invalid request / unknown method / invalid params / internal |
+| `-40` | the node is not bundling, or is starting up |
+| `-41` | the payout script is not a record template |
+| `-42` | request body too large (HTTP 413), refused before or while it is read |
+| `-43` | the verifier queue for the proof's system is full: retry later, nothing changed |
+
+A refusal that is a normal outcome (a bad proof, a late submit) is a **result** with a reason, never
+an error.
+
+| Limit (`yugen_task_proto::limits`) | Value |
+|---|---|
+| `PROOF_BYTES_MAX` | 1,835,008 bytes |
+| `RPC_BODY_MAX` | 7,605,568 bytes |
+| `LONGPOLL_MAX_MS` | 60,000 ms |
+| `BUNDLE_LEAVES_MAX`, `BUNDLE_ARITY_MAX`, `BUNDLE_DEPTH_MAX` | 4, 4, 5 |
+
+### 2.4 Encodings
+
+Byte strings are lowercase hex in JSON (input is accepted in either case); a 32-byte hash is 64 hex
+characters. Integers are JSON numbers. Optional fields are omitted when absent, never `null`
+(a decoder MUST accept their absence). Enumerations are lowercase strings as listed, except
+`WorkRefusal`, whose values are capitalised (`Invalid`, `Unknown`, `Late`, `Dead`, `Duplicate`,
+`Expired`).
+
+## 3. Methods
+
+### 3.1 `getbundletemplate "payout" [kinds] [max_level] [options]`
+
+Leases ready tasks to the prover known by `payout`, and registers or updates it.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `payout` | hex | the payout script the bundler writes into each task's record: empty (unclaimed), P2SH, P2PKH or `TX_PQPKH` (specification §15.2); else `-41` |
+| `kinds` | array or null | any of `a_job`, `b_internal`, `b_top` (other strings: `-32602`) |
+| `max_level` | 0..5 or null | the deepest tree level to accept |
+| `options.longpollid` | string | if equal to the current id, the call is held until the ready set changes or `LONGPOLL_MAX_MS` pass |
+| `options.max_tasks` | integer | tasks to lease in this reply (default 1) |
+| `options.system_a`, `options.system_b` | bool | which proof systems the prover proves (default both) |
+| `options.slots`, `slots_a`, `slots_b` | 1..255 | tasks in flight at once, and at most this many of each system (default 255: no limit) |
+
+Registration fields are applied on every call; an absent one keeps the registered value. A prover
+holding more leases than free slots is given at most 2 prepared tasks ahead.
+
+Reply `BundleTemplate`: `longpollid`, `tasks` (array of `BundleTask`, empty when none is ready),
+`ready` (ready tasks left unleased). A `BundleTask`:
+
+| Field | Meaning |
+|---|---|
+| `task_id` | the bundler's id of this lease's task |
+| `node` | equals `statement.digest` |
+| `kind`, `level`, `class`, `critical`, `auth_mode` | task kind; tree level (0 sub-bundle, 1-5 merges); fee class 0-3; on the critical path to a pending cap; the node's `auth_mode` |
+| `statement` | `digest`, `cells` (`depth`, `auth_mode`, `count`, `content`, `attr`, `proofs`), `children`, `half` (`b_internal` only) |
+| `inputs` | blobs (`name`, `url`, `sha256`, `bytes`) to fetch over HTTPS or with `getbundleinputs` |
+| `lease` | `deadline_ms` (Unix ms; after it the task may be reassigned), `lease_ms` |
+| `payout` | this proof's record: `script`, `slot`, `rec`, `est_pay`; `records` and `partner` for `a_job`/`b_top`; `known` and `pending` for `b_internal` |
+| `work` | `w_q`, the proof's weight (specification §13.3.1) |
+
+A prover MUST, before proving:
+
+1. check every input blob against its `sha256`;
+2. for a leaf child that carries `public` (the leaf's 345-byte public input), check
+   `H_leaf-pi(public) == lpi`;
+3. recompute `rec` from `script`, and for `a_job`/`b_top` check `H_node-recs(records) == cells.attr`;
+4. recompute `statement.digest` from the cells and children (specification §15.3): for `a_job` and
+   `b_top` the node digest `D`; for `b_internal` System B's Internal statement `E` with this proof's
+   own record cell (its `cells.attr` is zero, as the record list is not yet known).
+
+`children` holds `{"lpi", "public"?}` per leaf for a sub-bundle and `{"digest", "cells"}` per child
+for a merge. Inputs by kind: `a_job` names the children's System A outputs (`leaf<i>.a`,
+`child<i>.a`); `b_internal` its half's System B outputs (`leaf<i>.b`, `child<i>.b`); `b_top` the
+verified Internal proofs (`internal<h>.b`).
+
+### 3.2 `getbundleinputs "task_id"`
+
+The blobs a task's `inputs` name, inline: `{"task_id", "inputs": [{"name", "sha256", "data"}]}`.
+For a prover without the HTTPS side channel, and for a relay serving its miners.
+
+### 3.3 `submitbundlework {task_id, proof | proof_url + proof_sha256, latency?}`
+
+One proof a call. Exactly one of `proof` (inline hex, at most `PROOF_BYTES_MAX` bytes) and
+`proof_url` is set; `proof_sha256` is required with `proof_url` and checked when given with
+`proof`. `latency` (`relay_id`, `miner_id`, `rtt_ms`, `transfer_ms`, `turnaround_ms`) is filled by a
+pool's relay from its own measurement, never by the miner. Unknown fields are refused. Two or more
+positional arguments are refused (`-32602`, "one proof per call").
+
+Reply `SubmitWorkReply`: `task_id`, `verdict` (`accepted` or `refused`), `reason` when refused,
+`unlocked` (tasks made ready by this proof).
+
+| Reason | Meaning |
+|---|---|
+| `Invalid` | the proof does not verify, is oversize, or its SHA-256 differs |
+| `Unknown` | no such task |
+| `Late` | the lease ran out and the task is leased to another prover |
+| `Dead` | the node it proves toward is dead |
+| `Duplicate` | a proof for this task was already accepted |
+| `Expired` | the task was withdrawn while its node lives (superseded, cancelled, or the partner reissued) |
+
+### 3.4 `getbundlenotices "payout" [after]`
+
+The notices for the prover known by `payout` with `seq > after` (default 0), oldest first; the last
+4,096 are kept per prover. Reply `{"notices": [BundleNotice]}`; a notice is `seq`, `task_id`,
+`notice` (`withdrawn`, `expired`, `records`) and, for `records`, the four cells
+`c_A, c_I1, c_I2, c_T`. The same notices MAY be published on the ZMQ topic `bundlecancel`.
+
+### 3.5 `leavebundlework "payout"`
+
+Deregisters the prover: every lease it holds is released at once and its later proofs are refused.
+Reply `true`, or `false` if it was not registered. A prover that stops answering without leaving
+keeps its leases until they run out.
+
+### 3.6 Notification `bundlejobs`
+
+Raised (ZMQ, as `hashblock`) when ready tasks appear: `BundleJobsNotice` `{"seq", "longpollid",
+"ready", "critical"}`. A prover MAY long-poll `getbundletemplate` instead.
+
+## 4. Proof bytes
+
+### 4.1 System A
+
+The System A proof bytes as the proof system writes them (yugen-proof-a), verified against
+`statement.digest`.
+
+### 4.2 System B
+
+A System B task proof carries its public words:
+
+```text
+LE32(n) || n bytes of public words || proof bytes      n a multiple of 8, at least 32, at most 65,536
+```
+
+Words 0..4 of a top proof are the node digest. A prover MAY prefix this with the 4-byte magic
+`"YB2" 0x01`; the bundler accepts both and always forwards and hashes the node's form
+`LE32(word count) || words || proof`.
+
+## 5. Prover obligations, summary
+
+- Prove only tasks it has leased, one `submitbundlework` per proof.
+- Verify inputs and recompute the statement before proving (section 3.1).
+- Stop a task on `withdrawn`; it MAY finish one on `expired`.
+- Call `leavebundlework` before going away, so its leases go to others at once.
+
+## 6. Versioning
+
+A change to any encoding in `vectors/` is a new protocol version and is listed here. Fields may be
+added as optional fields; a decoder MUST ignore unknown fields in replies (requests to the bundler
+are strict where stated).
+
+| Version | Change |
+|---|---|
+| 1 | this document (contract revision 4: optional `public` on a leaf child) |
+
+## 7. Conformance
+
+`vectors/protocol.json` holds, by name, the JSON of every message of section 3 (several shapes of
+each: minimal, full, every refusal and notice kind) together with the wallet, template and P2P
+messages of `docs/contract.md`, the error codes and the limits. `vectors/rpc-params.json` holds the
+positional and named `getbundletemplate` argument forms and how the bundler reads each (the request
+it builds, or the error code). An implementation conforms when it encodes each value as given and
+decodes each back to the same value. The tests `crates/bundler-proto/tests/conformance.rs` and
+`crates/bundler-rpc/tests/conformance.rs` check this crate against them.

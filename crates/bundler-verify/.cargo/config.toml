@@ -1,0 +1,4 @@
+# As yugen-proof-a's own: leanVM's kernels are built for the host CPU.
+[build]
+rustflags = ["-C", "target-cpu=native"]
+jobs = 3
