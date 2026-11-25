@@ -1,6 +1,7 @@
 //! Acceptance: the node digests, record cells, `attr` and `bstmt` of the specification's vectors
-//! (`bundle.json`, 0.5.1) come out of the bundler's statement module, and the payee table encodes
-//! as the vectors do.
+//! (`bundle.json`, 0.5.1; the file is at 0.5.4, whose additions change no statement) come out of
+//! the bundler's statement module, the payee table encodes as the vectors do, and (0.5.4) the
+//! bundler builds and checks VB records as the specification's decoder reads them.
 
 use bundler_core::statement::{self, AnchorInfo, Bound, Records};
 use yugen_ref::bundle::Node;
@@ -9,7 +10,9 @@ use yugen_ref::transfer;
 fn vectors() -> Vec<serde_json::Value> {
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../yugen-spec/vectors/bundle.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
-    assert_eq!(v["spec_version"], "0.5.1", "the statement module is written against 0.5.1");
+    // The statement module is written against 0.5.1; 0.5.4 adds VB-record, output and envelope
+    // vectors and changes no statement, digest or encoding.
+    assert_eq!(v["spec_version"], "0.5.4", "bundle.json at 0.5.4");
     v["vectors"].as_array().unwrap().clone()
 }
 
@@ -91,7 +94,56 @@ fn bundle_vectors_digests_and_bstmt() {
         assert_eq!(root.digest, b32(&v["bstmt"]), "bstmt of {}", v["name"]);
         n += 1;
     }
-    assert_eq!(n, 17);
+    assert_eq!(n, 18);
+}
+
+/// Spec 0.5.4 (§15.1, §15.5): every record of every bundle vector passes the admission check
+/// `record_ok`, the bundler's `encode_bundle` writes the vector's encoding from the records, and the
+/// outputs a bundle creates are the vector's, indexed across records. A VB record with a compact size
+/// in a longer form, an output above `MAX_MONEY` or a withdrawal off its value balance is refused.
+#[test]
+fn vb_records_as_the_specification_reads_them() {
+    let mut vb = 0;
+    for v in vectors().iter().filter(|v| v["kind"] == "bundle") {
+        let enc = hex::decode(v["encoding"].as_str().unwrap()).unwrap();
+        let b = statement::decode_bundle(&enc).unwrap();
+        let h = v["height"].as_u64().unwrap() as u32;
+        let leaves: Vec<statement::BundleLeaf> = b
+            .records
+            .iter()
+            .map(|r| {
+                let a = b.anchors.iter().find(|a| a.slot == r.transfer.anchor_slot).unwrap();
+                let anchor = AnchorInfo { height: transfer::resolve_anchor(a.slot, h).unwrap(), anchor_root: a.anchor_root, reg_root: a.reg_root, block_hash: a.block_hash };
+                statement::BundleLeaf { transfer: r.transfer.clone(), vout: r.vout.clone(), vin: r.vin.clone(), anchor }
+            })
+            .collect();
+        assert_eq!(statement::encode_bundle(&b.tree, &leaves, b.proof_hash), enc, "{}", v["name"]);
+        let mut outs = Vec::new();
+        for (i, r) in b.records.iter().enumerate() {
+            let t = r.transfer.encode();
+            assert!(statement::record_ok(&t, r.vout.as_deref(), &r.vin), "{} record {i}", v["name"]);
+            if let Some(vo) = &r.vout {
+                vb += 1;
+                for (value, script) in yugen_ref::bundle::parse_vout(vo).unwrap() {
+                    outs.push(serde_json::json!({"transfer": i, "index": outs.len(), "value": value.to_string(), "script": hex::encode(script)}));
+                }
+                // A count in a longer form; for a withdrawal, one more zatoshi than the value balance.
+                let mut long = vec![0xfd, vo[0], 0];
+                long.extend_from_slice(&vo[1..]);
+                assert!(!statement::record_ok(&t, Some(&long), &r.vin));
+                if r.transfer.value_balance > 0 {
+                    let mut more = vo.clone();
+                    more[1] = more[1].wrapping_add(1);
+                    assert!(!statement::record_ok(&t, Some(&more), &r.vin));
+                }
+            }
+        }
+        assert_eq!(serde_json::Value::Array(outs), v["outputs"], "outputs of {}", v["name"]);
+        // The envelope's expiry: the first (lowest) anchor table entry (rule B1a).
+        let first = transfer::resolve_anchor(b.anchors[0].slot, h).unwrap();
+        assert_eq!(serde_json::json!(transfer::expiry_height(first)), v["expiry_height"], "expiry of {}", v["name"]);
+    }
+    assert!(vb >= 8, "{vb} VB records");
 }
 
 fn preorder<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {

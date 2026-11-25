@@ -1,9 +1,13 @@
 //! The Yugen leaf transaction (the node interface, W-TX / N-TX, accepted by the node agent): a v4
 //! overwintered transaction under version group `0x59474e47` with no Sapling or Sprout parts,
 //! followed by `compactsize transfer || compactsize proof_a || compactsize proof_b`.
+//!
+//! The envelope (spec 0.5.4: §7.9 rule 1a for a leaf, §15.1 rule B1a for a bundle): a bundle
+//! transaction, and a leaf without a transparent input, has lock time 0 and expiry height
+//! `h_a + ANCHOR_WINDOW`; for a bundle `h_a` is the height its first (lowest) anchor table entry
+//! resolves to. [`build`] writes that envelope; [`leaf_expiry`] and [`bundle_expiry`] compute it.
 
 use bundler_core::mempool::{Submission, WalletProofs};
-use yugen_ref::bundle::{DepositInput, Outpoint};
 use yugen_ref::transfer::{Transfer, FLAG_VB};
 
 pub const YUGEN_VERSION_GROUP_ID: u32 = 0x59474e47;
@@ -17,6 +21,9 @@ pub enum TxError {
     Shielded,
     Trailing,
     Transfer,
+    /// A leaf deposit (`value_balance < 0`): its input signatures sign the leaf transaction's
+    /// ZIP-243 digest, not `dep_sighash` (spec §15.5), so it cannot be a bundle record.
+    LeafDeposit,
 }
 
 struct Rd<'a>(&'a [u8]);
@@ -75,23 +82,23 @@ pub struct LeafTx {
     pub submission: Submission,
 }
 
-/// Parses a Yugen leaf transaction. `Err(NotYugen)` for any other transaction (the caller skips it).
+/// Parses a Yugen leaf transaction. `Err(NotYugen)` for any other transaction (the caller skips it),
+/// `Err(LeafDeposit)` for a deposit (it stays a leaf).
 pub fn parse(tx: &[u8]) -> Result<LeafTx, TxError> {
     let mut r = Rd(tx);
     let header = r.u32()?;
     if header != (4 | 0x8000_0000) || r.u32()? != YUGEN_VERSION_GROUP_ID {
         return Err(TxError::NotYugen);
     }
-    let mut vin = Vec::new();
-    for _ in 0..r.cs()? {
-        let txid: [u8; 32] = r.take(32)?.try_into().unwrap();
-        let index = r.u32()?;
-        let script_sig = r.var()?.to_vec();
+    let n_vin = r.cs()?;
+    for _ in 0..n_vin {
+        r.take(32 + 4)?;
+        r.var()?;
         r.take(4)?;
-        vin.push(DepositInput { prevout: Outpoint { txid, index }, script_sig });
     }
     let vout_start = tx.len() - r.0.len();
-    for _ in 0..r.cs()? {
+    let n_vout = r.cs()?;
+    for _ in 0..n_vout {
         r.take(8)?;
         r.var()?;
     }
@@ -107,20 +114,47 @@ pub fn parse(tx: &[u8]) -> Result<LeafTx, TxError> {
         return Err(TxError::Trailing);
     }
     let transfer = Transfer::decode(&tbytes).map_err(|_| TxError::Transfer)?;
+    if transfer.value_balance < 0 {
+        return Err(TxError::LeafDeposit);
+    }
+    // A withdrawal's outputs are its record's `vout`, byte for byte (the transfer hash covers them,
+    // §7.3); a leaf without VB has no transparent part (§7.9 rule 1a). Neither has inputs in a record.
     let vout = (transfer.flags() & FLAG_VB != 0).then_some(vout);
-    // Inputs belong to the record only for a deposit (value_balance < 0, spec §15.1).
-    let vin = if transfer.value_balance < 0 { vin } else { vec![] };
-    Ok(LeafTx { transfer, submission: Submission { transfer: tbytes, vout, vin, proofs: WalletProofs { a, b } } })
+    if vout.is_none() && (n_vin != 0 || n_vout != 0) {
+        return Err(TxError::Transfer);
+    }
+    Ok(LeafTx { transfer, submission: Submission { transfer: tbytes, vout, vin: vec![], proofs: WalletProofs { a, b } } })
 }
 
-/// Builds a Yugen transaction with no transparent parts: a leaf (tests and tools), or, with both
-/// proofs empty, a bundle transaction whose field is the §15.1 bundle encoding (node N-D4).
-pub fn build(transfer: &[u8], proof_a: &[u8], proof_b: &[u8]) -> Vec<u8> {
+/// The expiry height of a leaf transaction without a transparent input (§7.9 rule 1a):
+/// `h_a + ANCHOR_WINDOW`, `h_a` the transfer's anchor height for a block at `next_height`.
+pub fn leaf_expiry(transfer: &[u8], next_height: u32) -> Option<u32> {
+    let slot = *transfer.get(1)?;
+    yugen_ref::transfer::resolve_anchor(slot, next_height).map(yugen_ref::transfer::expiry_height)
+}
+
+/// The expiry height of a bundle transaction (§15.1, rule B1a since 0.5.4): `h_a + ANCHOR_WINDOW`,
+/// `h_a` the height the first anchor table entry of the field resolves to for a block at `next_height`.
+/// `None` when the field is not a bundle or that entry has expired.
+pub fn bundle_expiry(field: &[u8], next_height: u32) -> Option<u32> {
+    if field.len() < 3 || field[0] != yugen_ref::params::BUNDLE_VERSION {
+        return None;
+    }
+    yugen_ref::transfer::resolve_anchor(field[2], next_height).map(yugen_ref::transfer::expiry_height)
+}
+
+/// Builds a Yugen transaction with no transparent parts of its own: a leaf without VB (tests and
+/// tools), or, with both proofs empty, a bundle transaction whose field is the §15.1 bundle encoding
+/// (node N-D4), whose transparent parts are its VB records'. The envelope of spec 0.5.4: lock time 0,
+/// expiry height `expiry_height` ([`leaf_expiry`], [`bundle_expiry`]), Sapling value balance 0.
+pub fn build(transfer: &[u8], proof_a: &[u8], proof_b: &[u8], expiry_height: u32) -> Vec<u8> {
     let mut o = Vec::new();
     o.extend_from_slice(&(4u32 | 0x8000_0000).to_le_bytes());
     o.extend_from_slice(&YUGEN_VERSION_GROUP_ID.to_le_bytes());
     o.extend_from_slice(&[0, 0]); // vin, vout
-    o.extend_from_slice(&[0; 16]); // lock time, expiry, value balance
+    o.extend_from_slice(&0u32.to_le_bytes()); // lock time
+    o.extend_from_slice(&expiry_height.to_le_bytes());
+    o.extend_from_slice(&[0; 8]); // Sapling value balance
     o.extend_from_slice(&[0, 0, 0]);
     for v in [transfer, proof_a, proof_b] {
         write_cs(&mut o, v.len() as u64);

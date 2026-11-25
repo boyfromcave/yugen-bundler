@@ -88,7 +88,10 @@ impl NodeRpc for Ycashd {
     }
 
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {
-        let tx = crate::tx::build(&b.tx.0, &[], &[]);
+        // The envelope (spec 0.5.4, rule B1a): expiry from the field's first anchor table entry at the next block.
+        let (tip, _) = self.info()?;
+        let expiry = crate::tx::bundle_expiry(&b.tx.0, tip + 1).ok_or_else(|| bad("bundle field: first anchor expired"))?;
+        let tx = crate::tx::build(&b.tx.0, &[], &[], expiry);
         // The node counts words, the job wire counts bytes (and may carry a magic).
         let pb = bundler_core::b2proc::submit_form(&b.proof_b.0);
         // The node checks both proofs (b2verify) before it answers: a ~2 MB body on a loaded node.

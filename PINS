@@ -1,4 +1,4 @@
-# <repository> <commit>: sibling checkouts this repository builds against (README "Building").
-yugen-spec 914f77a
-yugen-falcon 3cead48
-yugen-proof-a f79c8b5
+# <repository> <git URL> <commit>: sibling checkouts this repository builds against (README "Building").
+yugen-spec https://github.com/boyfromcave/yugen-spec.git 77af00586e6645c16f1db468c6b75f4e1059cb36
+yugen-falcon https://github.com/boyfromcave/yugen-falcon.git 874438b9f6c119ae917b1121fe32da45e09b99a4
+yugen-proof-a https://github.com/boyfromcave/yugen-proof-a.git bbe5c5f6441a8f4eb757d27a47ad0483ee8b388a

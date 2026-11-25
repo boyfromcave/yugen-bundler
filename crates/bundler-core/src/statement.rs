@@ -326,6 +326,35 @@ pub fn est_tree_and_run_bytes(nodes: u64, scripts: u64) -> (u64, u64) {
     (2 + nodes * 10 + scripts * 36, scripts * 44)
 }
 
+/// A transfer record of §15.1: the transfer, then `vout` iff flag `VB`, then `vin` iff a deposit.
+pub fn encode_record(transfer: &[u8], vout: Option<&[u8]>, vin: &[DepositInput]) -> Vec<u8> {
+    let mut o = transfer.to_vec();
+    if let Some(v) = vout {
+        o.extend_from_slice(v);
+    }
+    if !vin.is_empty() {
+        bundle::write_compact(&mut o, vin.len() as u64);
+        for i in vin {
+            o.extend_from_slice(&i.prevout.txid);
+            o.extend_from_slice(&i.prevout.index.to_le_bytes());
+            bundle::write_compact(&mut o, i.script_sig.len() as u64);
+            o.extend_from_slice(&i.script_sig);
+        }
+    }
+    o
+}
+
+/// Spec 0.5.4 (§15.1): whether a transfer's VB record (its `vout` and `vin`) is exactly one a bundle
+/// decoder reads back as given: compact sizes in shortest form, every value and running sum within
+/// `MAX_MONEY`, a withdrawal's outputs summing to its value balance, a deposit's inputs non-empty
+/// with no outpoint twice, nothing after them.
+pub fn record_ok(transfer: &[u8], vout: Option<&[u8]>, vin: &[DepositInput]) -> bool {
+    match split_record(&encode_record(transfer, vout, vin)) {
+        Ok(r) => r.vout.as_deref() == vout && r.vin == vin && r.transfer.encode() == transfer,
+        Err(_) => false,
+    }
+}
+
 /// One transfer of a bundle with what its record needs.
 #[derive(Clone, Debug)]
 pub struct BundleLeaf {

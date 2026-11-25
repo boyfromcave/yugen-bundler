@@ -27,3 +27,7 @@ codegen-units = 1
 
 [profile.test]
 opt-level = 3
+
+# yugen-ref takes yugen-falcon by git rev; yugen-proof-a takes it by path. One copy: the sibling checkout.
+[patch."https://github.com/boyfromcave/yugen-falcon.git"]
+yugen-falcon = { path = "../../../yugen-falcon" }

@@ -202,6 +202,11 @@ impl Mempool {
         if s.vout.is_some() != (t.value_balance != 0) || s.vin.is_empty() != (t.value_balance >= 0) {
             no!(Refusal::Malformed);
         }
+        // Spec 0.5.4 (§15.1): the VB record exactly as the bundle decoder reads it, so no record that
+        // B1 refuses enters a bundle (one bad record makes the whole bundle invalid).
+        if t.value_balance != 0 && !statement::record_ok(&s.transfer, s.vout.as_deref(), &s.vin) {
+            no!(Refusal::Malformed);
+        }
         if s.proofs.a.len() as u64 > consts::LEAF_PROOF_MAX_A || s.proofs.b.len() as u64 > consts::LEAF_PROOF_MAX_B {
             no!(Refusal::Malformed);
         }

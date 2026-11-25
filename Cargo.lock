@@ -458,6 +458,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "yugen-falcon"
 version = "0.1.0"
+source = "git+https://github.com/boyfromcave/yugen-falcon.git?rev=874438b9f6c119ae917b1121fe32da45e09b99a4#874438b9f6c119ae917b1121fe32da45e09b99a4"
 dependencies = [
  "fn-dsa-comm",
  "fn-dsa-vrfy",

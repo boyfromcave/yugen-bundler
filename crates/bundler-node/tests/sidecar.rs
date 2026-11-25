@@ -109,7 +109,7 @@ fn run(pooled: bool) {
         let mut g = node.0.lock().unwrap();
         for (i, t) in ts.iter().enumerate() {
             let s = testkit::submission(&seeded, t, 80);
-            let raw = tx::build(&s.transfer, &s.proofs.a, &s.proofs.b);
+            let raw = tx::build(&s.transfer, &s.proofs.a, &s.proofs.b, tx::leaf_expiry(&s.transfer, TIP + 1).unwrap());
             let p = tx::parse(&raw).unwrap();
             assert_eq!(p.transfer, *t);
             g.mempool.push((format!("{i:064x}"), raw));
@@ -202,7 +202,7 @@ fn per_block_cap() {
     for i in 0..8u64 {
         let t = testkit::transfer(500 + i, 1, TIP, true);
         let s = testkit::submission(&seeded, &t, 80);
-        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), tx::build(&s.transfer, &s.proofs.a, &s.proofs.b)));
+        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), tx::build(&s.transfer, &s.proofs.a, &s.proofs.b, tx::leaf_expiry(&s.transfer, TIP + 1).unwrap())));
     }
     let b = Bundler::new(cfg, MockVerifier);
     let api = Arc::new(CoreApi::with_clock(b, clock));
@@ -251,7 +251,7 @@ fn min_transfers_delivers_the_merge_not_a_lone_sub() {
     for i in 0..4u64 {
         let t = testkit::transfer(700 + i, 1, TIP, true);
         let s = testkit::submission(&seeded, &t, 80);
-        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), tx::build(&s.transfer, &s.proofs.a, &s.proofs.b)));
+        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), tx::build(&s.transfer, &s.proofs.a, &s.proofs.b, tx::leaf_expiry(&s.transfer, TIP + 1).unwrap())));
     }
     let api = Arc::new(CoreApi::with_clock(Bundler::new(cfg, MockVerifier), clock));
     let mut sc = Sidecar::new(node.clone(), api.clone(), sidecar::Config { per_block_max: 4, seed_blocks: 130, min_transfers: 4, ..Default::default() });
