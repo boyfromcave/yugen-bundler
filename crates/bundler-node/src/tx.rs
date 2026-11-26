@@ -129,18 +129,29 @@ pub fn parse(tx: &[u8]) -> Result<LeafTx, TxError> {
 /// The expiry height of a leaf transaction without a transparent input (§7.9 rule 1a):
 /// `h_a + ANCHOR_WINDOW`, `h_a` the transfer's anchor height for a block at `next_height`.
 pub fn leaf_expiry(transfer: &[u8], next_height: u32) -> Option<u32> {
+    leaf_expiry_at(transfer, next_height, yugen_ref::params::ACTIVATION_HEIGHT)
+}
+
+/// [`leaf_expiry`] on a network whose Yugen activation height is `activation` (regtest, devnet).
+pub fn leaf_expiry_at(transfer: &[u8], next_height: u32, activation: u32) -> Option<u32> {
     let slot = *transfer.get(1)?;
-    yugen_ref::transfer::resolve_anchor(slot, next_height).map(yugen_ref::transfer::expiry_height)
+    bundler_core::chain::resolve_anchor_at(slot, next_height, activation).map(yugen_ref::transfer::expiry_height)
 }
 
 /// The expiry height of a bundle transaction (§15.1, rule B1a since 0.5.4): `h_a + ANCHOR_WINDOW`,
 /// `h_a` the height the first anchor table entry of the field resolves to for a block at `next_height`.
 /// `None` when the field is not a bundle or that entry has expired.
 pub fn bundle_expiry(field: &[u8], next_height: u32) -> Option<u32> {
+    bundle_expiry_at(field, next_height, yugen_ref::params::ACTIVATION_HEIGHT)
+}
+
+/// [`bundle_expiry`] on a network whose Yugen activation height is `activation` (regtest, devnet):
+/// the reference's `resolve_anchor` fixes it at the mainnet value.
+pub fn bundle_expiry_at(field: &[u8], next_height: u32, activation: u32) -> Option<u32> {
     if field.len() < 3 || field[0] != yugen_ref::params::BUNDLE_VERSION {
         return None;
     }
-    yugen_ref::transfer::resolve_anchor(field[2], next_height).map(yugen_ref::transfer::expiry_height)
+    bundler_core::chain::resolve_anchor_at(field[2], next_height, activation).map(yugen_ref::transfer::expiry_height)
 }
 
 /// Builds a Yugen transaction with no transparent parts of its own: a leaf without VB (tests and

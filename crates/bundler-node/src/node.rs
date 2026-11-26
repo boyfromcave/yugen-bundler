@@ -41,7 +41,8 @@ pub trait NodeRpc {
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError>;
 }
 
-pub struct Ycashd(pub Client);
+/// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
+pub struct Ycashd(pub Client, pub u32);
 
 fn hexv<const N: usize>(v: &Value) -> Option<[u8; N]> {
     hex::decode(v.as_str()?).ok()?.try_into().ok()
@@ -90,7 +91,7 @@ impl NodeRpc for Ycashd {
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {
         // The envelope (spec 0.5.4, rule B1a): expiry from the field's first anchor table entry at the next block.
         let (tip, _) = self.info()?;
-        let expiry = crate::tx::bundle_expiry(&b.tx.0, tip + 1).ok_or_else(|| bad("bundle field: first anchor expired"))?;
+        let expiry = crate::tx::bundle_expiry_at(&b.tx.0, tip + 1, self.1).ok_or_else(|| bad("bundle field: first anchor expired"))?;
         let tx = crate::tx::build(&b.tx.0, &[], &[], expiry);
         // The node counts words, the job wire counts bytes (and may carry a magic).
         let pb = bundler_core::b2proc::submit_form(&b.proof_b.0);

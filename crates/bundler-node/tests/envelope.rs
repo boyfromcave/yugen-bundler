@@ -59,3 +59,16 @@ fn leaf_parse_takes_only_records_a_bundle_can_hold() {
     let raw = tx::build(&d.encode(), &[1], &[2], expiry);
     assert_eq!(tx::parse(&raw).unwrap_err(), tx::TxError::LeafDeposit);
 }
+
+/// Devnet regression: with Yugen activated at 112, a bundle anchored at 128 submitted at tip 140 has
+/// expiry 128 + ANCHOR_WINDOW. The reference's `resolve_anchor` fixes activation at the mainnet value
+/// and called this anchor expired ("bundle field: first anchor expired" from `submit_bundle`).
+#[test]
+fn bundle_expiry_honours_the_configured_activation_height() {
+    let field = [yugen_ref::params::BUNDLE_VERSION, 0, yugen_ref::transfer::anchor_slot(128)];
+    assert_eq!(tx::bundle_expiry(&field, 141), None, "mainnet activation: anchor 128 is below it");
+    assert_eq!(tx::bundle_expiry_at(&field, 141, 112), Some(128 + yugen_ref::params::ANCHOR_WINDOW));
+    assert_eq!(tx::leaf_expiry_at(&[0, field[2]], 141, 112), Some(128 + yugen_ref::params::ANCHOR_WINDOW));
+    // Below the configured activation the anchor is still refused, as the spec rule says.
+    assert_eq!(tx::bundle_expiry_at(&field, 141, 129), None);
+}

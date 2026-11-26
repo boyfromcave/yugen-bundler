@@ -35,7 +35,8 @@ fn main() {
     }
     let get = |k: &str, d: &str| o.get(k).cloned().unwrap_or_else(|| d.to_string());
     let num = |k: &str, d: u64| get(k, &d.to_string()).parse::<u64>().unwrap_or_else(|_| die(k));
-    let node = Ycashd(Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) });
+    let activation = num("activation-height", yugen_ref::params::ACTIVATION_HEIGHT as u64) as u32;
+    let node = Ycashd(Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) }, activation);
     let work = std::path::PathBuf::from(get("work", "target/bundlerd"));
 
     let a = if o.contains_key("no-system-a") { None } else { Some(SystemA::new().unwrap_or_else(|e| die(&e))) };
@@ -54,7 +55,6 @@ fn main() {
     let b_root = b.as_ref().map(|b| b.cfg.clone());
     let v = Arc::new(NodeVerifiedWallet(RealVerifier { wallet: MockVerifier, a, b }));
     let pool = Arc::new(SplitPool::new(v.clone() as Arc<dyn ProofVerifier + Send + Sync>, 2, 64, 1, num("b2queue", 4) as usize));
-    let activation = num("activation-height", yugen_ref::params::ACTIVATION_HEIGHT as u64) as u32;
     let cfg = Config {
         max_bundle_transfers: num("max-bundle", 4) as usize,
         activation_height: activation,
