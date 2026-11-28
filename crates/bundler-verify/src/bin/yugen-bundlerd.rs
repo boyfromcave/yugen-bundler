@@ -4,11 +4,11 @@
 //! own process on its own queue (C-31).
 //!
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
-//!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4]] \
+//!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>]
 
 use bundler_core::api::CoreApi;
-use bundler_core::b2proc::{B2Config, B2Process};
+use bundler_core::b2proc::{self, B2Config, B2Process};
 use bundler_core::{Bundler, Config, MockVerifier, ProofVerifier, SplitPool};
 use bundler_node::node::Ycashd;
 use bundler_node::rpc::Client;
@@ -39,6 +39,13 @@ fn main() {
     let node = Ycashd(Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) }, activation);
     let work = std::path::PathBuf::from(get("work", "target/bundlerd"));
 
+    // System B proofs are verified this many at once (`--b2workers`, 0 or absent: one a processor,
+    // as many as the available memory holds); verdicts still apply in the order proofs arrived.
+    let (cores, mem) = b2proc::host_capacity();
+    let b_workers = match num("b2workers", 0) as usize {
+        0 => b2proc::auto_workers(cores, mem),
+        n => n,
+    };
     let a = if o.contains_key("no-system-a") { None } else { Some(SystemA::new().unwrap_or_else(|e| die(&e))) };
     let b = o.get("b2verify").map(|bin| {
         B2Process::new(B2Config {
@@ -47,14 +54,18 @@ fn main() {
             rate: num("b2rate", 2) as u32,
             work: work.join("b2"),
             timeout: Duration::from_secs(num("b2timeout-s", 600)),
-            max_running: 1,
+            max_running: b_workers,
             own_group: true,
         })
         .unwrap_or_else(|e| die(&e.to_string()))
     });
-    let b_root = b.as_ref().map(|b| b.cfg.clone());
+    if b.is_some() {
+        eprintln!("b2verify workers {b_workers} (cores {cores}, available memory {})", mem.map_or("unknown".into(), |m| format!("{} MiB", m >> 20)));
+    }
+    // The root check is one call at a time on the sidecar's loop.
+    let b_root = b.as_ref().map(|b| B2Config { max_running: 1, ..b.cfg.clone() });
     let v = Arc::new(NodeVerifiedWallet(RealVerifier { wallet: MockVerifier, a, b }));
-    let pool = Arc::new(SplitPool::new(v.clone() as Arc<dyn ProofVerifier + Send + Sync>, 2, 64, 1, num("b2queue", 4) as usize));
+    let pool = Arc::new(SplitPool::new(v.clone() as Arc<dyn ProofVerifier + Send + Sync>, 2, 64, b_workers, (num("b2queue", 4) as usize).max(b_workers)));
     let cfg = Config {
         max_bundle_transfers: num("max-bundle", 4) as usize,
         activation_height: activation,

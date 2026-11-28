@@ -122,3 +122,34 @@ fn submit_form_is_the_node_wire() {
     assert_ne!(bundler_core::statement::proof_hash(2, &framed), bundler_core::statement::proof_hash(2, &node));
     assert_eq!(bundler_core::b2proc::submit_form(b"opaque"), b"opaque".to_vec());
 }
+
+#[test]
+fn several_at_once_up_to_max_running() {
+    // Each call records how many ran beside it; four threads, two slots.
+    let body = "d=$(dirname \"$0\"); mkdir -p \"$d/run\"; f=\"$d/run/$$\"; touch \"$f\"; ls \"$d/run\" | wc -l >> \"$d/seen\"; sleep 0.3; rm \"$f\"; echo \"ACCEPT x\"";
+    let (p, dir) = script("slots2", body);
+    let p = std::sync::Arc::new(B2Process::new(B2Config { max_running: 2, timeout: Duration::from_secs(5), ..p.cfg.clone() }).unwrap());
+    let t = Instant::now();
+    let hs: Vec<_> = (0..4).map(|_| { let p = p.clone(); std::thread::spawn(move || p.verify_node(TaskKind::BTop, 0, 0, &D, &wire(&D))) }).collect();
+    for h in hs {
+        assert_eq!(h.join().unwrap(), Ok(()));
+    }
+    let seen: Vec<usize> = std::fs::read_to_string(dir.join("seen")).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(seen.len(), 4);
+    assert!(seen.iter().all(|&n| n <= 2), "never more than two at once: {seen:?}");
+    // Two at a time: about two call times, not four.
+    assert!(t.elapsed() < Duration::from_millis(1100), "{:?}", t.elapsed());
+}
+
+#[test]
+fn workers_follow_cores_and_memory() {
+    const G: u64 = 1 << 30;
+    assert_eq!(auto_workers(16, None), 1, "memory unknown: one");
+    assert_eq!(auto_workers(16, Some(4 * G)), 1, "always at least one");
+    assert_eq!(auto_workers(16, Some(ROOT_CALL_BYTES + 3 * NODE_CALL_BYTES)), 3, "memory bounds it");
+    assert_eq!(auto_workers(4, Some(1024 * G)), 4, "cores bound it");
+    assert_eq!(auto_workers(256, Some(4096 * G)), MAX_WORKERS);
+    assert_eq!(auto_workers(0, Some(1024 * G)), 1);
+    let (cores, _) = host_capacity();
+    assert!(cores >= 1);
+}

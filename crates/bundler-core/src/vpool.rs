@@ -3,10 +3,15 @@
 //! [`VerifyPool::try_submit`] queues it without blocking (a full queue hands it back),
 //! [`VerifyPool::drain`] collects finished verdicts without blocking, and
 //! [`crate::Bundler::finish_proof`] applies each.
+//!
+//! Several workers verify at once, but verdicts are released in the order their jobs were
+//! queued: a verdict that finishes early waits for every earlier one. The core therefore sees the
+//! same verdicts in the same order whatever the worker count; only the time changes.
 
 use crate::bundler::PendingProof;
 use crate::verify::ProofVerifier;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,17 +25,41 @@ pub struct Verdict {
     pub took: Duration,
 }
 
+/// The queue side: the sender and the next sequence number, under one lock so numbers follow the
+/// queue's order and a job handed back (queue full) takes none.
+struct Queue {
+    tx: Option<SyncSender<(u64, PendingProof)>>,
+    next: u64,
+}
+
+/// The verdict side: finished verdicts not yet released, and the next number to release.
+struct Out {
+    rx: Receiver<(u64, Verdict)>,
+    held: BTreeMap<u64, Verdict>,
+    next: u64,
+}
+
+impl Out {
+    /// Moves the verdicts in queue order that are ready into `into`.
+    fn release(&mut self, into: &mut Vec<Verdict>) {
+        while let Some(v) = self.held.remove(&self.next) {
+            into.push(v);
+            self.next += 1;
+        }
+    }
+}
+
 pub struct VerifyPool {
-    tx: Option<SyncSender<PendingProof>>,
+    queue: Mutex<Queue>,
     /// Behind a mutex so the pool is `Sync` (an API adapter shares it between request threads).
-    rx: Mutex<Receiver<Verdict>>,
+    out: Mutex<Out>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl VerifyPool {
     /// `threads` workers (at least one), at most `capacity` jobs waiting beside those in work.
     pub fn new(v: Arc<dyn ProofVerifier + Send + Sync>, threads: usize, capacity: usize) -> Self {
-        let (tx, jobs) = mpsc::sync_channel::<PendingProof>(capacity);
+        let (tx, jobs) = mpsc::sync_channel::<(u64, PendingProof)>(capacity);
         let (out, rx) = mpsc::channel();
         let jobs = Arc::new(Mutex::new(jobs));
         let workers = (0..threads.max(1))
@@ -39,52 +68,77 @@ impl VerifyPool {
                 std::thread::Builder::new()
                     .name(format!("verify-{i}"))
                     .spawn(move || loop {
-                        let job = match jobs.lock().map(|r| r.recv()) {
+                        let (seq, job) = match jobs.lock().map(|r| r.recv()) {
                             Ok(Ok(job)) => job,
                             _ => return,
                         };
                         let t = Instant::now();
                         // A verifier that panics refuses the proof; the worker lives on.
                         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.verify_task_at(job.kind, job.auth_mode, job.depth, &job.statement, &job.proof))).unwrap_or(false);
-                        if out.send(Verdict { job, ok, took: t.elapsed() }).is_err() {
+                        if out.send((seq, Verdict { job, ok, took: t.elapsed() })).is_err() {
                             return;
                         }
                     })
                     .expect("spawn a verifier thread")
             })
             .collect();
-        Self { tx: Some(tx), rx: Mutex::new(rx), workers }
+        Self { queue: Mutex::new(Queue { tx: Some(tx), next: 0 }), out: Mutex::new(Out { rx, held: BTreeMap::new(), next: 0 }), workers }
+    }
+
+    /// The number of worker threads.
+    pub fn threads(&self) -> usize {
+        self.workers.len()
     }
 
     /// Queue `job`; never blocks. `Err(job)` when the queue is full.
     pub fn try_submit(&self, job: PendingProof) -> Result<(), PendingProof> {
-        match self.tx.as_ref().expect("pool open").try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(j)) | Err(TrySendError::Disconnected(j)) => Err(j),
+        let mut q = self.queue.lock().unwrap();
+        let seq = q.next;
+        match q.tx.as_ref().expect("pool open").try_send((seq, job)) {
+            Ok(()) => {
+                q.next += 1;
+                Ok(())
+            }
+            Err(TrySendError::Full((_, j))) | Err(TrySendError::Disconnected((_, j))) => Err(j),
         }
     }
 
-    /// Every verdict finished so far; never blocks.
+    /// Every verdict finished so far whose earlier jobs are finished too, in queue order; never
+    /// blocks.
     pub fn drain(&self) -> Vec<Verdict> {
         let mut out = Vec::new();
-        let rx = self.rx.lock().unwrap();
-        loop {
-            match rx.try_recv() {
-                Ok(v) => out.push(v),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return out,
-            }
+        let mut o = self.out.lock().unwrap();
+        while let Ok((seq, v)) = o.rx.try_recv() {
+            o.held.insert(seq, v);
         }
+        o.release(&mut out);
+        out
     }
 
-    /// Wait up to `timeout` for one verdict (for tests and an idle loop; the job loop uses [`Self::drain`]).
+    /// Wait up to `timeout` for the next verdict in queue order (for tests and an idle loop; the
+    /// job loop uses [`Self::drain`]).
     pub fn wait(&self, timeout: Duration) -> Option<Verdict> {
-        self.rx.lock().unwrap().recv_timeout(timeout).ok()
+        let end = Instant::now() + timeout;
+        let mut o = self.out.lock().unwrap();
+        loop {
+            let next = o.next;
+            if let Some(v) = o.held.remove(&next) {
+                o.next += 1;
+                return Some(v);
+            }
+            match o.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok((seq, v)) => {
+                    o.held.insert(seq, v);
+                }
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
     }
 }
 
 impl Drop for VerifyPool {
     fn drop(&mut self) {
-        self.tx.take();
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).tx.take();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -108,8 +162,9 @@ impl VerdictSource for VerifyPool {
 }
 
 /// System A and System B on separate pools (decision C-31): a System B verification runs as its own
-/// process and holds up to 9.6 GB, so it gets its own small worker set (one by default) and bounded
-/// queue, and a slow B queue never holds back System A proofs.
+/// process and holds up to 9.6 GB, so it gets its own small worker set (sized to the host's cores
+/// and memory by [`crate::b2proc::auto_workers`], or one) and bounded queue, and a slow B queue
+/// never holds back System A proofs.
 pub struct SplitPool {
     pub a: VerifyPool,
     pub b: VerifyPool,

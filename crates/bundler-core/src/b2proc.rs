@@ -3,8 +3,8 @@
 //!
 //! The verifier holds 5.25 GB (`node`) to 9.57 GB (`root`) of peak footprint, so it is never
 //! linked into the bundler: each call is a child process with a timeout, at most `max_running` at
-//! once (one by default). A timeout, a crash, a signal, any exit code but 0, or output other than
-//! one `ACCEPT` line is a rejection.
+//! once (`yugen-bundlerd` sizes it to the host with [`auto_workers`]). A timeout, a crash, a
+//! signal, any exit code but 0, or output other than one `ACCEPT` line is a rejection.
 //!
 //! Wire form of a System B task proof (the public words travel with the proof):
 //! `LE32(n) || n bytes of public words (.inout) || proof bytes` (the form the node verifies,
@@ -68,6 +68,36 @@ pub fn b2_kind(kind: TaskKind, depth: u8) -> Option<&'static str> {
         (TaskKind::BInternal(_), _) => Some("i"),
         (TaskKind::A, _) => None,
     }
+}
+
+/// Peak footprint budgeted for one `b2verify node` call (5.25 GB measured, with headroom).
+pub const NODE_CALL_BYTES: u64 = 6 << 30;
+/// Peak footprint kept back for the `b2verify root` check, which runs beside the node calls.
+pub const ROOT_CALL_BYTES: u64 = 10 << 30;
+/// Upper bound on the System B verification workers [`auto_workers`] picks.
+pub const MAX_WORKERS: usize = 16;
+
+/// System B verification workers for a host of `cores` processors and `mem` bytes of available
+/// memory: one call a processor, as many as the memory holds at [`NODE_CALL_BYTES`] each after
+/// [`ROOT_CALL_BYTES`], between 1 and [`MAX_WORKERS`]. With the memory unknown: one (each call
+/// may hold over 5 GB).
+pub fn auto_workers(cores: usize, mem: Option<u64>) -> usize {
+    let by_mem = match mem {
+        Some(m) => (m.saturating_sub(ROOT_CALL_BYTES) / NODE_CALL_BYTES) as usize,
+        None => 1,
+    };
+    cores.min(by_mem).clamp(1, MAX_WORKERS)
+}
+
+/// The host's processors and available memory (`MemAvailable` of `/proc/meminfo`; `None` where
+/// the file is absent), for [`auto_workers`].
+pub fn host_capacity() -> (usize, Option<u64>) {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+        let l = m.lines().find(|l| l.starts_with("MemAvailable:"))?;
+        l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kib| kib * 1024)
+    });
+    (cores, mem)
 }
 
 #[derive(Clone, Debug)]
