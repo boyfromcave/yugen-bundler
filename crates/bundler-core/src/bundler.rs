@@ -231,6 +231,9 @@ pub struct Bundler<V> {
     /// Every payout script seen (miners and copies): a bound on the distinct scripts of a tree.
     known_payees: BTreeSet<Script>,
     pub stats: Stats,
+    /// The pool as the node reports it (`yugen_getinfo`): `(pool_balance_zat, pool_cap_next_zat)`.
+    /// `None` (an older node) selects every deposit, as before.
+    pub pool: Option<(i64, i64)>,
     next_id: u64,
     jobs_seq: u64,
 }
@@ -272,6 +275,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             stats: Stats::default(),
             next_id: 1,
             jobs_seq: 0,
+            pool: None,
         }
     }
 
@@ -889,9 +893,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 by_class[self.eff_class(nf1) as usize].push((e.order_key, *nf1, e.received_ms));
             }
         }
-        for class in (0..4).rev() {
-            let mut v = std::mem::take(&mut by_class[class]);
+        for v in by_class.iter_mut() {
             v.sort();
+        }
+        self.cap_filter(&mut by_class);
+        for class in (0..4).rev() {
+            let v = std::mem::take(&mut by_class[class]);
             let mut at = 0;
             let k = self.cfg.sub_leaves_max.clamp(1, params::BUNDLE_LEAVES_MAX);
             while v.len() - at >= k {
@@ -904,6 +911,27 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 let nfs: Vec<Nf> = rest.iter().map(|x| x.1).collect();
                 self.new_sub(now, &nfs);
             }
+        }
+    }
+
+    /// The node's S3 (§13.3.6): a deposit is skipped when `B - debited - (vb + fee) > cap(h)`, and the
+    /// beta5 node refuses a bundle holding a would-be-skipped transfer. Starting from the pool balance
+    /// less the transfers already under live nodes, deposits are taken in selection order only while
+    /// the running balance stays within the cap; the rest stay pending (they still expire).
+    fn cap_filter(&self, by_class: &mut [Vec<(B32, Nf, Ms)>; 4]) {
+        let Some((balance, cap)) = self.pool else { return };
+        let delta = |e: &crate::mempool::Entry| e.transfer.value_balance as i128 + e.transfer.fee() as i128;
+        let mut b = balance as i128 - self.mempool.entries.values().filter(|e| matches!(e.state, EntryState::Covered(_))).map(delta).sum::<i128>();
+        for class in (0..4).rev() {
+            by_class[class].retain(|x| {
+                let e = &self.mempool.entries[&x.1];
+                let d = delta(e);
+                if e.transfer.value_balance < 0 && b - d > cap as i128 {
+                    return false;
+                }
+                b -= d;
+                true
+            });
         }
     }
 

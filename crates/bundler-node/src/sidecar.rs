@@ -102,6 +102,8 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
 
     fn follow(&mut self, st: &mut Step) -> Result<(), RpcError> {
         let (tip, _) = self.node.info()?;
+        let pool = self.node.pool()?;
+        self.api.with(|core, _| core.pool = pool);
         if self.chain.is_empty() {
             for h in tip.saturating_sub(self.cfg.seed_blocks).max(self.cfg.activation_height)..=tip {
                 let b = self.node.block(h)?;

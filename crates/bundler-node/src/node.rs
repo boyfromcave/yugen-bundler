@@ -32,6 +32,11 @@ pub struct BundleReply {
 pub trait NodeRpc {
     /// `(tip height, Yugen active for the next block)` from `yugen_getinfo`.
     fn info(&self) -> Result<(u32, bool), RpcError>;
+    /// `(pool_balance_zat, pool_cap_next_zat)` from `yugen_getinfo`; `None` when the node has no such
+    /// fields (an older node), and the bundler then selects every deposit.
+    fn pool(&self) -> Result<Option<(i64, i64)>, RpcError> {
+        Ok(None)
+    }
     fn block(&self, height: u32) -> Result<NodeBlock, RpcError>;
     /// `getrawmempool` (txids, RPC order hex).
     fn mempool(&self) -> Result<Vec<String>, RpcError>;
@@ -56,6 +61,11 @@ impl NodeRpc for Ycashd {
     fn info(&self) -> Result<(u32, bool), RpcError> {
         let v = self.0.call("yugen_getinfo", json!([]))?;
         Ok((v["tip_height"].as_u64().ok_or_else(|| bad("tip_height"))? as u32, v["active"].as_bool().unwrap_or(false)))
+    }
+
+    fn pool(&self) -> Result<Option<(i64, i64)>, RpcError> {
+        let v = self.0.call("yugen_getinfo", json!([]))?;
+        Ok(v["pool_balance_zat"].as_i64().zip(v["pool_cap_next_zat"].as_i64()))
     }
 
     fn block(&self, height: u32) -> Result<NodeBlock, RpcError> {
