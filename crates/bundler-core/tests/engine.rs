@@ -1083,3 +1083,36 @@ fn lone_miner_one_task_at_a_time_reaches_the_merge() {
     }
     panic!("no root of four: {log:?}");
 }
+
+/// S3 (§13.3.6): a deposit that would take the pool above `cap(next)` stays pending instead of
+/// entering a bundle the beta5 node refuses; without pool data (an older node) every deposit goes in.
+#[test]
+fn deposits_stop_at_the_pool_cap() {
+    for pool in [None, Some((900_000i64, 1_000_000i64))] {
+        let mut r = rig(0);
+        r.b.cfg.sub_wait_ms = 0;
+        r.b.pool = pool;
+        let ts = r.submit(1, 3, 0);
+        // Turn them into deposits of 60,000 zat each (the mock verifier holds no record).
+        for t in &ts {
+            r.b.mempool
+                .entries
+                .get_mut(&t.nf[0])
+                .unwrap()
+                .transfer
+                .value_balance = -60_000 - fee(0) as i64;
+        }
+        r.b.assemble(r.now + 1);
+        let covered = ts
+            .iter()
+            .filter(|t| {
+                matches!(
+                    r.b.mempool.entries[&t.nf[0]].state,
+                    bundler_core::mempool::EntryState::Covered(_)
+                )
+            })
+            .count();
+        // Each deposit raises B by 60,000: the room of 100,000 holds one of the three.
+        assert_eq!(covered, if pool.is_some() { 1 } else { 3 }, "{pool:?}");
+    }
+}
