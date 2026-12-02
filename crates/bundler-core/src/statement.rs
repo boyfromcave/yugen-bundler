@@ -384,8 +384,17 @@ pub fn encode_bundle(tree: &Node, leaves: &[BundleLeaf], proof_hash: [B32; 2]) -
 
 /// W1 to W5 for a block whose one heavy transaction is this bundle (§16.2), by the reference rule.
 /// `bytes` includes W5's coinbase term.
+/// The room a node's block template keeps free for the coinbase beside W5's bound (ycash6
+/// `yugen::TEMPLATE_COINBASE_RESERVE`, doc/yugen-node.md N-D20; kogany
+/// `yugen_mempool::TEMPLATE_COINBASE_RESERVE`). The node's mempool refuses a bundle over it
+/// (`yugen-bundle-over-template-budget`), so the bundler builds within it.
+pub const TEMPLATE_COINBASE_RESERVE: u64 = 50_000;
+
+/// W1 to W5 for a lone bundle of `bytes` (its record run's term included), and the template
+/// budget: W5's weight bound less [`TEMPLATE_COINBASE_RESERVE`] (N-D20).
 pub fn fits_block(bytes: u64, proof_a: u64, proof_b: u64) -> bool {
     safety::check_block_weight(0, &[TxWeight { kind: TxKind::Bundle, bytes, proofs: vec![proof_a, proof_b] }]).is_ok()
+        && bytes + proof_a + proof_b + TEMPLATE_COINBASE_RESERVE <= params::BLOCK_WEIGHT_MAX - params::LEAF_RESERVE
 }
 
 pub fn decode_bundle(b: &[u8]) -> Result<Bundle, bundle::BundleError> {

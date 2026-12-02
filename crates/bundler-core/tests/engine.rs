@@ -494,7 +494,8 @@ fn one_bundle_a_block_within_w5() {
     // A full 4,096 tree with a claimed TX_PQPKH record on every node and 400 distinct paid scripts
     // is over W5 (finding F-2), so the root holds fewer.
     assert!(c.transfers <= 4_096 && c.transfers >= 3_000, "{}", c.transfers);
-    let limit = params::BLOCK_WEIGHT_MAX - params::LEAF_RESERVE;
+    // N-D20: within the template budget, W5 less the coinbase reserve, as the node's mempool checks.
+    let limit = params::BLOCK_WEIGHT_MAX - params::LEAF_RESERVE - statement::TEMPLATE_COINBASE_RESERVE;
     assert!(c.weight() <= limit, "{} > {limit}", c.weight());
     let tx = TxWeight { kind: TxKind::Bundle, bytes: c.bundle_bytes + c.run_bytes, proofs: vec![c.proof_bytes.0, c.proof_bytes.1] };
     assert_eq!(safety::check_block_weight(0, &[tx.clone()]), Ok(()));
@@ -1115,4 +1116,16 @@ fn deposits_stop_at_the_pool_cap() {
         // Each deposit raises B by 60,000: the room of 100,000 holds one of the three.
         assert_eq!(covered, if pool.is_some() { 1 } else { 3 }, "{pool:?}");
     }
+}
+
+/// N-D20 (ycash6 doc/yugen-node.md): `fits_block` is W5 less the node template's coinbase reserve, so
+/// a bundle within 50,000 bytes of W5, which no template selects, is never offered.
+#[test]
+fn fits_block_keeps_the_template_coinbase_reserve() {
+    let room = params::BLOCK_WEIGHT_MAX - params::LEAF_RESERVE - statement::TEMPLATE_COINBASE_RESERVE;
+    let (pa, pb) = (1_500_000, room - 1_500_000 - 20_000);
+    assert!(statement::fits_block(20_000, pa, pb));
+    assert!(!statement::fits_block(20_001, pa, pb));
+    // Within W5 itself, but not the reserve.
+    assert!(!statement::fits_block(20_000 + statement::TEMPLATE_COINBASE_RESERVE, pa, pb));
 }
