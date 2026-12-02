@@ -95,6 +95,7 @@ with ycash6 and kogany `yugen_checktransfer`), its error number and the `reason`
 | `deposit-coin` | -26 | a deposit input is coinbase or not P2PKH/`TX_PQPKH` | `malformed` |
 | `deposit-script` | -26 | a deposit scriptSig fails under §15.5 `dep_sighash` | `malformed` |
 | `deposit-balance` | -26 | inputs ≠ deposit + outputs (SPEC-220) | `malformed` |
+| `capacity` | -26 | the pool's value cap is reached or its note tree is full: temporary, the wallet waits and submits again (no leaf fallback) | `capacity` |
 
 An unknown code is `malformed`. Error numbers `-25`, `-28` (warming up) and `-10` (downloading
 blocks) are `busy` whatever the message. Route deposit refuses an input that exists only in the

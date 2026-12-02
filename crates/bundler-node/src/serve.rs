@@ -81,6 +81,7 @@ pub fn refusal_of(code: i64, message: &str) -> TransferRefusal {
         "spent" | "deposit-unconfirmed" => TransferRefusal::Spent,
         "conflict" | "duplicate" => TransferRefusal::Conflict,
         "bad-proof" => TransferRefusal::BadProof,
+        "capacity" => TransferRefusal::Capacity,
         _ => TransferRefusal::Malformed,
     }
 }

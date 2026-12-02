@@ -51,6 +51,10 @@ pub enum TransferRefusal {
     Duplicate,
     /// The node is not accepting transfers (full, or starting up).
     Busy,
+    /// Temporary: the pool's value cap is reached or its note tree is full (the node's
+    /// `capacity`, ycash6 `doc/yugen-bundler-first.md` ruling 2). The wallet waits and submits
+    /// again; a leaf would be refused for the same reason.
+    Capacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

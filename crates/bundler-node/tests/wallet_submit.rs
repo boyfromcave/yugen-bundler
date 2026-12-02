@@ -179,6 +179,8 @@ fn node_refusal_is_mapped() {
         (-26, "spent: bad-yugen-nullifier-spent", TransferRefusal::Spent),
         (-26, "deposit-unconfirmed: bad-yugen-bundle-deposit-unconfirmed", TransferRefusal::Spent),
         (-26, "anchor-window", TransferRefusal::AnchorWindow),
+        (-26, "capacity: bad-yugen-value-cap", TransferRefusal::Capacity),
+        (-26, "capacity: bad-yugen-tree-full", TransferRefusal::Capacity),
         (-26, "fee-too-low: below the class", TransferRefusal::FeeTooLow),
         (-26, "wrong-route: bad-yugen-leaf-without-leaffee", TransferRefusal::WrongRoute),
         (-26, "not-active: bad-yugen-tx-before-activation", TransferRefusal::Busy),
