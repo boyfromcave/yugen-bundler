@@ -66,25 +66,22 @@ impl<V, N> NodeFed<V, N> {
 }
 
 /// The wire refusal for the node's reject reason (`bad-yugen-…` and the mempool's own reasons).
-pub fn refusal_of(code: i64, reason: &str) -> TransferRefusal {
-    let r = reason.to_ascii_lowercase();
-    // -28: warming up; -10: downloading blocks.
-    if code == -28 || code == -10 || r.contains("busy") || r.contains("full") || r.contains("warm") {
-        TransferRefusal::Busy
-    } else if r.contains("proof") {
-        TransferRefusal::BadProof
-    } else if r.contains("anchor") || r.contains("expir") || r.contains("window") {
-        TransferRefusal::AnchorWindow
-    } else if r.contains("fee") {
-        TransferRefusal::FeeTooLow
-    } else if r.contains("in-mempool") || r.contains("conflict") {
-        TransferRefusal::Conflict
-    } else if r.contains("spent") || r.contains("nullifier") || r.contains("missing-inputs") || r.contains("missingorspent") {
-        TransferRefusal::Spent
-    } else if r.contains("route") || r.contains("leaffee") {
-        TransferRefusal::WrongRoute
-    } else {
-        TransferRefusal::Malformed
+pub fn refusal_of(code: i64, message: &str) -> TransferRefusal {
+    // -25: another check is running; -28: warming up; -10: downloading blocks.
+    if code == -25 || code == -28 || code == -10 {
+        return TransferRefusal::Busy;
+    }
+    // The node's message is `<code>` or `<code>: <detail>`; the code is matched exactly.
+    let refusal = message.split_once(": ").map_or(message, |(c, _)| c);
+    match refusal {
+        "busy" | "not-active" | "node-fault" => TransferRefusal::Busy,
+        "wrong-route" => TransferRefusal::WrongRoute,
+        "fee-too-low" => TransferRefusal::FeeTooLow,
+        "anchor-window" => TransferRefusal::AnchorWindow,
+        "spent" | "deposit-unconfirmed" => TransferRefusal::Spent,
+        "conflict" | "duplicate" => TransferRefusal::Conflict,
+        "bad-proof" => TransferRefusal::BadProof,
+        _ => TransferRefusal::Malformed,
     }
 }
 

@@ -72,11 +72,33 @@ against `dep_sighash`, and the balance) without entering the transaction in its 
 ```json
 {"jsonrpc":"1.0","id":"yugen-bundler","method":"yugen_checktransfer","params":[{"tx":"<hex>","route":"leaf"}]}
 → {"result":{"ok":true,"nf1":"<64 hex>"},"error":null}
-→ {"result":null,"error":{"code":-26,"message":"bad-yugen-proof-a"}}
+→ {"result":null,"error":{"code":-26,"message":"bad-proof: bad-yugen-proof-a"}}
 ```
-The node's reject reason maps to `reason` (`…proof…` → `bad-proof`, `…in-mempool…`/`conflict` →
-`conflict`, `…spent…`/`…nullifier…`/`missing-inputs` → `spent`, `…anchor…`/`…expir…` →
-`anchor-window`, `…fee…` → `fee-too-low`, codes `-28`/`-10` → `busy`, anything else → `malformed`).
+A refusal's message is exactly `<code>` or `<code>: <detail>`; the code is the text before the
+first `": "` (or the whole message), matched exactly, never as a substring. The closed set (shared
+with ycash6 and kogany `yugen_checktransfer`), its error number and the `reason` it maps to:
+
+| code | error | meaning | `reason` |
+|---|---|---|---|
+| `busy` | -25 | another check is running | `busy` |
+| `not-active` | -26 | Yugen not active at the next block | `busy` |
+| `node-fault` | -26 | the verifier helper or pool state failed (not a verdict) | `busy` |
+| `malformed` | -26 | decode, structure, size, reserved flags, any other reason | `malformed` |
+| `wrong-route` | -26 | `LEAFFEE`/route mismatch, not a deposit on route deposit | `wrong-route` |
+| `fee-too-low` | -26 | fee below the class or admission rule | `fee-too-low` |
+| `anchor-window` | -26 | anchor outside the window or expiring soon | `anchor-window` |
+| `spent` | -26 | a nullifier spent on chain, or an input missing or spent | `spent` |
+| `conflict` | -26 | conflicts with the mempool (nullifier or input) | `conflict` |
+| `duplicate` | -27 | the transaction is already in the mempool | `conflict` |
+| `bad-proof` | -26 | proof A or B does not verify | `bad-proof` |
+| `deposit-unconfirmed` | -26 | a deposit input is not a confirmed coin (mempool-only) | `spent` |
+| `deposit-coin` | -26 | a deposit input is coinbase or not P2PKH/`TX_PQPKH` | `malformed` |
+| `deposit-script` | -26 | a deposit scriptSig fails under §15.5 `dep_sighash` | `malformed` |
+| `deposit-balance` | -26 | inputs ≠ deposit + outputs (SPEC-220) | `malformed` |
+
+An unknown code is `malformed`. Error numbers `-25`, `-28` (warming up) and `-10` (downloading
+blocks) are `busy` whatever the message. Route deposit refuses an input that exists only in the
+node's mempool (`deposit-unconfirmed`): the coin must be unspent in the confirmed UTXO set.
 A transport error (node down, timeout) is `busy`, and so is a submission while `--checks` (default
 2) node checks are already running: the wallet may try another bundler or fall back (rule 5). A
 transfer already held answers `duplicate` without a node check.

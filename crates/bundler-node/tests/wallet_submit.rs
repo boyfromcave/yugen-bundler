@@ -173,11 +173,22 @@ fn deposit_with_inputs_reaches_a_candidate_bundle() {
 #[test]
 fn node_refusal_is_mapped() {
     for (code, reason, want) in [
-        (-26, "bad-yugen-proof-a", TransferRefusal::BadProof),
-        (-26, "bad-yugen-nullifier-in-mempool", TransferRefusal::Conflict),
-        (-26, "bad-yugen-nullifier-spent", TransferRefusal::Spent),
-        (-26, "bad-yugen-anchor", TransferRefusal::AnchorWindow),
-        (-26, "bad-yugen-bundle-deposit-script", TransferRefusal::Malformed),
+        (-26, "bad-proof: bad-yugen-proof-a", TransferRefusal::BadProof),
+        (-26, "conflict: bad-yugen-nullifier-in-mempool", TransferRefusal::Conflict),
+        (-27, "duplicate: txn-already-in-mempool", TransferRefusal::Conflict),
+        (-26, "spent: bad-yugen-nullifier-spent", TransferRefusal::Spent),
+        (-26, "deposit-unconfirmed: bad-yugen-bundle-deposit-unconfirmed", TransferRefusal::Spent),
+        (-26, "anchor-window", TransferRefusal::AnchorWindow),
+        (-26, "fee-too-low: below the class", TransferRefusal::FeeTooLow),
+        (-26, "wrong-route: bad-yugen-leaf-without-leaffee", TransferRefusal::WrongRoute),
+        (-26, "not-active: bad-yugen-tx-before-activation", TransferRefusal::Busy),
+        (-26, "node-fault: yugen-verifier-failed", TransferRefusal::Busy),
+        (-25, "busy", TransferRefusal::Busy),
+        (-26, "deposit-script: bad-yugen-bundle-deposit-script", TransferRefusal::Malformed),
+        (-26, "malformed: TX decode failed", TransferRefusal::Malformed),
+        // Exact codes only: a substring of a known code is not that code.
+        (-26, "bad-yugen-proof-a", TransferRefusal::Malformed),
+        (-26, "spent-ish: x", TransferRefusal::Malformed),
         (-28, "Loading block index...", TransferRefusal::Busy),
     ] {
         let (wallet, api, fed, _) = setup(Check::Refuse(code, reason));
