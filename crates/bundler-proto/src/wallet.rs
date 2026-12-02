@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 pub enum SubmitTransfer {
     /// A leaf transaction (flag `LEAFFEE`), consensus serialization; the proofs are inside it.
     Leaf { tx: Bytes },
+    /// A deposit (decision record yugen-bundler-first rule 2): the leaf envelope whose input
+    /// scriptSigs sign `dep_sighash` (spec §15.5), a carrier for the record `transfer || vout || vin`.
+    /// Not valid as a leaf transaction.
+    Deposit { tx: Bytes },
     /// A bundle-only transfer (spec §7.1 encoding, 232 bytes or more) and its two wallet proofs.
     Bundle {
         transfer: Bytes,
@@ -22,6 +26,7 @@ pub enum SubmitTransfer {
 pub enum Route {
     Leaf,
     Bundle,
+    Deposit,
 }
 
 /// Why a transfer is not admitted (plan §7 admission, TP-1).

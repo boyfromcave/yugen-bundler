@@ -1,11 +1,11 @@
 //! The bundler as a sidecar beside ycashd (M2, decision C-32): leaf transfers from the node's
-//! mempool, tasks to miners over the contract's JSON-RPC, finished bundles to the node by
+//! mempool and from wallets (`submittransfer` routes leaf and deposit, checked by the node), tasks to miners over the contract's JSON-RPC, finished bundles to the node by
 //! `submitbundle` (several a block). System A verified in process; System B by `b2verify` in its
 //! own process on its own queue (C-31).
 //!
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
-//!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>]
+//!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2]
 
 use bundler_core::api::CoreApi;
 use bundler_core::b2proc::{self, B2Config, B2Process};
@@ -36,7 +36,8 @@ fn main() {
     let get = |k: &str, d: &str| o.get(k).cloned().unwrap_or_else(|| d.to_string());
     let num = |k: &str, d: u64| get(k, &d.to_string()).parse::<u64>().unwrap_or_else(|_| die(k));
     let activation = num("activation-height", yugen_ref::params::ACTIVATION_HEIGHT as u64) as u32;
-    let node = Ycashd(Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) }, activation);
+    let client = Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) };
+    let node = Ycashd(client.clone(), activation);
     let work = std::path::PathBuf::from(get("work", "target/bundlerd"));
 
     // System B proofs are verified this many at once (`--b2workers`, 0 or absent: one a processor,
@@ -83,8 +84,13 @@ fn main() {
     };
     let core = Bundler::new(cfg, VerifierRef(v));
     let api = Arc::new(CoreApi::new(core).with_pool(pool));
+    // Wallets submit transfers and deposits here (`submittransfer`); the node checks each one
+    // (`yugen_checktransfer`) on the server's threads, `--checks` at once (decision record
+    // yugen-bundler-first rules 2 and 3).
+    let mut fed = NodeFed::new(api.clone(), Ycashd(client, activation));
+    fed.max_checks = (num("checks", bundler_node::serve::CHECKS_AT_ONCE as u64) as usize).max(1);
     let rpc_cfg = bundler_rpc::Config { auth: o.get("auth").cloned(), ..Default::default() };
-    let _server = bundler_rpc::serve(&get("listen", "127.0.0.1:18240"), Arc::new(NodeFed(api.clone())), rpc_cfg).unwrap_or_else(|e| die(&e.to_string()));
+    let _server = bundler_rpc::serve(&get("listen", "127.0.0.1:18240"), Arc::new(fed), rpc_cfg).unwrap_or_else(|e| die(&e.to_string()));
     let mut sc = Sidecar::new(node, api.clone(), sidecar::Config { per_block_max: num("per-block", 4) as usize, activation_height: activation, min_transfers: num("min-deliver-transfers", 1) as u32, ..Default::default() });
     if let Some(cfg) = b_root {
         // The root's System B top proof gets the final `b2verify root` checks before it leaves.

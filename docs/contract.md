@@ -42,22 +42,44 @@ Refusals that are a normal outcome (a bad proof, a late submit) are **results**,
 ## 2. Wallet side (TP-2)
 
 ### 2.1 `submittransfer {route, ...}`
-Either route, one call. Leaf: a transaction with `LEAFFEE`. Bundle: the transfer and its two
-wallet proofs.
+One call, three routes. Leaf: a transaction with `LEAFFEE`. Deposit: a deposit in the same leaf
+envelope whose input scriptSigs sign `dep_sighash` (spec §15.5) instead of the ZIP-243 digest; it is
+not valid as a leaf, only a carrier for the record `transfer || vout || vin`. Bundle: the transfer
+and its two wallet proofs.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"submittransfer","params":[
   {"route":"bundle","transfer":"<232+ bytes hex>","proof_a":"<hex>","proof_b":"<hex>"}]}
 {"jsonrpc":"2.0","id":1,"method":"submittransfer","params":[{"route":"leaf","tx":"<hex>"}]}
+{"jsonrpc":"2.0","id":1,"method":"submittransfer","params":[{"route":"deposit","tx":"<hex>"}]}
 ```
-Reply, keyed by `nf_1` (spec §15.9):
+Reply, keyed by `nf_1` (spec §15.9); `route` echoes the route taken (`leaf`, `deposit`, `bundle`):
 ```json
 {"nf1":"21…21","route":"bundle","accepted":true}
 {"nf1":"22…22","route":"bundle","accepted":false,"reason":"bad-proof"}
+{"nf1":"23…23","route":"deposit","accepted":true}
 ```
 `reason`: `malformed`, `wrong-route`, `fee-too-low`, `anchor-window`, `spent`, `conflict`,
 `bad-proof`, `duplicate` (with `accepted: true`, the transfer is already held), `busy`. A length out
 of range (§1.3) is error `-32602`.
+
+**Node mode** (`yugen-bundlerd` beside ycashd; decision record yugen-bundler-first, ycash6
+`doc/yugen-bundler-first.md`, rules 2 and 3). The sidecar serves routes `leaf` and `deposit`; route
+`bundle` is error `-32602` (the sidecar has no wallet-proof verifier of its own). A deposit sent as
+`leaf` is `wrong-route`. Before it admits a transfer the sidecar asks its node, which runs its
+mempool admission checks (both wallet proofs; for a deposit each input unspent and its scriptSig
+against `dep_sighash`, and the balance) without entering the transaction in its mempool:
+```json
+{"jsonrpc":"1.0","id":"yugen-bundler","method":"yugen_checktransfer","params":[{"tx":"<hex>","route":"leaf"}]}
+→ {"result":{"ok":true,"nf1":"<64 hex>"},"error":null}
+→ {"result":null,"error":{"code":-26,"message":"bad-yugen-proof-a"}}
+```
+The node's reject reason maps to `reason` (`…proof…` → `bad-proof`, `…in-mempool…`/`conflict` →
+`conflict`, `…spent…`/`…nullifier…`/`missing-inputs` → `spent`, `…anchor…`/`…expir…` →
+`anchor-window`, `…fee…` → `fee-too-low`, codes `-28`/`-10` → `busy`, anything else → `malformed`).
+A transport error (node down, timeout) is `busy`, and so is a submission while `--checks` (default
+2) node checks are already running: the wallet may try another bundler or fall back (rule 5). A
+transfer already held answers `duplicate` without a node check.
 
 ### 2.2 `gettransferstatus "nf1"`
 ```json
@@ -69,8 +91,9 @@ of range (§1.3) is error `-32602`.
 ```
 
 ### 2.3 What it replaces
-`sendrawtransaction` keeps taking leaf transactions; a bundle-only transfer is not a transaction
-(spec §7.2, §7.9 rule 1) and goes only through `submittransfer`.
+`sendrawtransaction` keeps taking leaf transactions (the wallet's fallback, decision record
+yugen-bundler-first rule 5); a bundle-only transfer is not a transaction (spec §7.2, §7.9 rule 1)
+and a `dep_sighash`-signed deposit is not a valid one: both go only through `submittransfer`.
 
 ### 2.4 lightwalletd
 `proto/bundler_wallet.proto`: service `BundlerWallet`, `SubmitTransfer` and `GetTransferStatus`,

@@ -44,6 +44,13 @@ pub trait NodeRpc {
     fn raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>, RpcError>;
     /// `submitbundle {"tx", "proofs": [A, B]}` (the node interface, "N: M2", ycash6 `3c5c5736c`).
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError>;
+    /// `yugen_checktransfer [{"tx":hex,"route":"leaf"|"deposit"}]` (decision record
+    /// yugen-bundler-first rule 3): the node's admission checks for a submitted transfer, without
+    /// entering it in the mempool. `Ok(nf1)` when it passes; a refusal is `Err(RpcError::Node(code,
+    /// reason))`. The default (an older node) refuses every submission as busy.
+    fn check_transfer(&self, _tx: &[u8], _route: &str) -> Result<B32, RpcError> {
+        Err(RpcError::Io("yugen_checktransfer not available".into()))
+    }
 }
 
 /// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
@@ -98,6 +105,16 @@ impl NodeRpc for Ycashd {
         }
     }
 
+    fn check_transfer(&self, tx: &[u8], route: &str) -> Result<B32, RpcError> {
+        // The node verifies both wallet proofs (and a deposit's scripts) before it answers.
+        let c = Client { timeout: self.0.timeout.max(CHECK_TRANSFER_TIMEOUT), ..self.0.clone() };
+        let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route}]))?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
+        }
+        hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))
+    }
+
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {
         // The envelope (spec 0.5.4, rule B1a): expiry from the field's first anchor table entry at the next block.
         let (tip, _) = self.info()?;
@@ -110,6 +127,9 @@ impl NodeRpc for Ycashd {
         submit_reply(c.call("submitbundle", json!([{"tx": hex::encode(tx), "proofs": [hex::encode(&b.proof_a.0), hex::encode(&pb)]}])))
     }
 }
+
+/// Read/write timeout for `yugen_checktransfer` (both wallet proofs verified on a ~1.4 MB body).
+pub const CHECK_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Read/write timeout for `submitbundle` (900 s): the node runs the full System B check on a ~2 MB
 /// body before replying; a short timeout (EAGAIN) made the bundler retry a bundle already accepted.
