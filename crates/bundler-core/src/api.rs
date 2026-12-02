@@ -315,12 +315,13 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
     }
 
     fn transfer_status(&self, nf1: &Hash32) -> Result<wire::TransferStatus, ApiError> {
-        Ok(match self.with(|b, _| b.status(&nf1.0)) {
+        let (status, txid) = self.with(|b, _| (b.status(&nf1.0), b.mempool.mined_txid.get(&nf1.0).copied()));
+        Ok(match status {
             TransferStatus::Unknown => wire::TransferStatus::Unknown,
             TransferStatus::Announced | TransferStatus::Pending => wire::TransferStatus::Pending,
             TransferStatus::InCandidate => wire::TransferStatus::InBundleCandidate,
-            // DIFF: the core is not told transaction ids; the node fills `txid`.
-            TransferStatus::Mined { height } => wire::TransferStatus::Mined { height, txid: Hash32([0; 32]) },
+            // The txid the node reported for the block's transfer (the bundle's for a bundled one).
+            TransferStatus::Mined { height } => wire::TransferStatus::Mined { height, txid: Hash32(txid.unwrap_or([0; 32])) },
             TransferStatus::Dropped(r) => wire::TransferStatus::Dropped {
                 reason: match r {
                     DropReason::Expired => wire::DropReason::Expired,

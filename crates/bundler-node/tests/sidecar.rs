@@ -28,7 +28,7 @@ struct FakeNode(Arc<Mutex<Fake>>);
 
 fn node_block(h: u32, fork: u64, transfers: Vec<Transfer>, bundles: Vec<[u8; 32]>) -> NodeBlock {
     let b = testkit::block(h, fork, vec![]);
-    NodeBlock { height: h, hash: b.hash, root_after: b.anchor_root, transfers, bundles, reg_root: None }
+    NodeBlock { height: h, hash: b.hash, root_after: b.anchor_root, transfers, txids: vec![], bundles, reg_root: None }
 }
 
 impl NodeRpc for FakeNode {

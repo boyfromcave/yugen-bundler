@@ -64,7 +64,7 @@ impl NodeRpc for FakeNode {
     }
     fn block(&self, h: u32) -> Result<NodeBlock, RpcError> {
         let b = testkit::block(h, 0, vec![]);
-        Ok(NodeBlock { height: h, hash: b.hash, root_after: b.anchor_root, transfers: vec![], bundles: vec![], reg_root: None })
+        Ok(NodeBlock { height: h, hash: b.hash, root_after: b.anchor_root, transfers: vec![], txids: vec![], bundles: vec![], reg_root: None })
     }
     fn mempool(&self) -> Result<Vec<String>, RpcError> {
         Ok(vec![])

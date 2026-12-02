@@ -75,7 +75,7 @@ pub fn info_of(b: &NodeBlock) -> BlockInfo {
         // leaf checks bind it (ycash6 `RegRoot()`), never zero bytes (M2 devnet: wallet B leaves failed).
         reg_root: b.reg_root.unwrap_or_else(empty_reg_root),
         auth_mode: 0,
-        applied: b.transfers.iter().map(|t| AppliedTransfer { nf: t.nf, cm: t.cm }).collect(),
+        applied: b.transfers.iter().enumerate().map(|(i, t)| AppliedTransfer { nf: t.nf, cm: t.cm, txid: b.txids.get(i).copied().unwrap_or([0; 32]) }).collect(),
         spent_other: vec![],
         bundles: b.bundles.clone(),
     }

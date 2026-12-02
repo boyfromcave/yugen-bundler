@@ -14,6 +14,9 @@ pub struct NodeBlock {
     pub hash: B32,
     pub root_after: [u8; 48],
     pub transfers: Vec<Transfer>,
+    /// The txid of each of `transfers` as the node prints it (a bundled transfer's is the bundle's); zero
+    /// where the node gives none.
+    pub txids: Vec<B32>,
     /// `bstmt` of every bundle the block holds (proposed field `bundles`; empty while absent).
     pub bundles: Vec<B32>,
     /// The exit registry root after the block (`reg_root`); `None` while the node does not report it,
@@ -80,15 +83,16 @@ impl NodeRpc for Ycashd {
         let mut hash: B32 = hexv(&v["hash"]).ok_or_else(|| bad("hash"))?;
         hash.reverse();
         let root_after = hexv(&v["root_after"]).unwrap_or([0; 48]);
-        let mut transfers = vec![];
+        let (mut transfers, mut txids) = (vec![], vec![]);
         for t in v["transfers"].as_array().into_iter().flatten() {
             let b = hex::decode(t["transfer"].as_str().unwrap_or("")).map_err(|_| bad("transfer"))?;
             transfers.push(Transfer::decode(&b).map_err(|_| bad("transfer"))?);
+            txids.push(hexv::<32>(&t["txid"]).unwrap_or([0; 32]));
         }
         // B-RPC-2 lists each bundle as an object with its `stmt`; a bare hex string is read too.
         let bundles = v["bundles"].as_array().into_iter().flatten().filter_map(|b| hexv::<32>(b).or_else(|| hexv::<32>(&b["stmt"]))).collect();
         let reg_root = hexv(&v["reg_root"]);
-        Ok(NodeBlock { height, hash, root_after, transfers, bundles, reg_root })
+        Ok(NodeBlock { height, hash, root_after, transfers, txids, bundles, reg_root })
     }
 
     fn mempool(&self) -> Result<Vec<String>, RpcError> {
