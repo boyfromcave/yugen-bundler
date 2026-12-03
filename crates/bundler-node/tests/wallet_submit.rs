@@ -56,6 +56,8 @@ enum Check {
 struct FakeNode {
     check: Arc<Mutex<Check>>,
     calls: Arc<Mutex<Vec<(usize, String)>>>,
+    /// Coins spent elsewhere (txid, index).
+    spent: Arc<Mutex<Vec<([u8; 32], u32)>>>,
 }
 
 impl NodeRpc for FakeNode {
@@ -75,6 +77,9 @@ impl NodeRpc for FakeNode {
     fn submit_bundle(&self, _: &CandidateBundle) -> Result<BundleReply, RpcError> {
         Ok(BundleReply { accepted: true, txid: None, reason: None })
     }
+    fn coin_unspent(&self, txid: &[u8; 32], index: u32) -> Result<bool, RpcError> {
+        Ok(!self.spent.lock().unwrap().contains(&(*txid, index)))
+    }
     fn check_transfer(&self, tx: &[u8], route: &str) -> Result<[u8; 32], RpcError> {
         self.calls.lock().unwrap().push((tx.len(), route.to_string()));
         match *self.check.lock().unwrap() {
@@ -90,7 +95,7 @@ fn setup(check: Check) -> (Bundler<MockVerifier>, Arc<CoreApi<MockVerifier>>, No
 }
 
 fn setup_with(check: Check, cfg: Config) -> (Bundler<MockVerifier>, Arc<CoreApi<MockVerifier>>, NodeFed<MockVerifier, FakeNode>, FakeNode) {
-    let node = FakeNode { check: Arc::new(Mutex::new(check)), calls: Arc::default() };
+    let node = FakeNode { check: Arc::new(Mutex::new(check)), calls: Arc::default(), spent: Arc::default() };
     let mut wallet = Bundler::new(cfg.clone(), MockVerifier);
     let mut core = Bundler::new(cfg, MockVerifier);
     for h in TIP - 130..=TIP {
@@ -180,7 +185,7 @@ fn node_refusal_is_mapped() {
         (-26, "conflict: bad-yugen-nullifier-in-mempool", TransferRefusal::Conflict),
         (-27, "duplicate: txn-already-in-mempool", TransferRefusal::Conflict),
         (-26, "spent: bad-yugen-nullifier-spent", TransferRefusal::Spent),
-        (-26, "deposit-unconfirmed: bad-yugen-bundle-deposit-unconfirmed", TransferRefusal::Spent),
+        (-26, "deposit-unconfirmed: bad-yugen-bundle-deposit-unconfirmed", TransferRefusal::Busy),
         (-26, "anchor-window", TransferRefusal::AnchorWindow),
         (-26, "capacity: bad-yugen-value-cap", TransferRefusal::Capacity),
         (-26, "capacity: bad-yugen-tree-full", TransferRefusal::Capacity),
@@ -274,4 +279,59 @@ fn a_lone_transfer_becomes_a_bundle_of_one() {
     let bundle = yugen_ref::bundle::Bundle::decode(&bundler_core::api::candidate_to_wire(c).tx.0).unwrap();
     assert_eq!(bundle.records.len(), 1);
     assert_eq!(bundle.records[0].transfer, t);
+}
+
+#[test]
+fn same_nf1_other_bytes_is_checked_again() {
+    // The refusal memo is keyed by nf_1 and the bytes: a bad transaction carrying someone's nf_1
+    // never answers for a different transaction with that nf_1.
+    let (wallet, _, fed, node) = setup(Check::Refuse(-26, "bad-proof: bad-yugen-proof-a"));
+    let (_, raw) = leaf_tx(&wallet, 11);
+    fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw.clone()) }).unwrap();
+    let mut other = raw.clone();
+    let last = other.len() - 5;
+    other[last] ^= 1;
+    if tx::parse(&other).is_ok() {
+        fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(other) }).unwrap();
+        assert_eq!(node.calls.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn deposit_with_a_spent_input_leaves_the_candidate() {
+    let (wallet, api, fed, node) = setup(Check::Ok);
+    let (t, vin, raw) = deposit_tx(&wallet, 40);
+    assert!(fed.submit_transfer(SubmitTransfer::Deposit { tx: Bytes(raw) }).unwrap().accepted);
+    for s in 41..44 {
+        let (_, raw) = leaf_tx(&wallet, s);
+        assert!(fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw) }).unwrap().accepted);
+    }
+    let holds = |api: &CoreApi<MockVerifier>| {
+        api.candidates(8).into_iter().any(|c| {
+            yugen_ref::bundle::Bundle::decode(&bundler_core::api::candidate_to_wire(c).tx.0).unwrap().records.iter().any(|r| r.transfer == t)
+        })
+    };
+    for _ in 0..30 {
+        advance(11_000);
+        api.tick();
+        api.pump();
+        mine_tasks(&api);
+        api.pump();
+        if holds(&api) {
+            break;
+        }
+    }
+    assert!(holds(&api), "the deposit reached a candidate");
+    let mut sc = sidecar::Sidecar::new(node.clone(), api.clone(), sidecar::Config::default());
+    sc.step().unwrap();
+    assert!(api.with(|c, _| c.mempool.entries.contains_key(&t.nf[0])), "unspent inputs: kept");
+    // Its first input is spent elsewhere: the next check drops it and no candidate carries it.
+    node.spent.lock().unwrap().push((vin[0].prevout.txid, vin[0].prevout.index));
+    let mut dropped = vec![];
+    for _ in 0..sidecar::DEPOSIT_CHECK_STEPS {
+        dropped.extend(sc.step().unwrap().dropped_deposits);
+    }
+    assert_eq!(dropped, vec![t.nf[0]]);
+    assert!(!api.with(|c, _| c.mempool.entries.contains_key(&t.nf[0])));
+    assert!(!holds(&api), "no candidate carries the deposit");
 }

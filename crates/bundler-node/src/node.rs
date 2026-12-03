@@ -54,6 +54,11 @@ pub trait NodeRpc {
     fn check_transfer(&self, _tx: &[u8], _route: &str) -> Result<B32, RpcError> {
         Err(RpcError::Io("yugen_checktransfer not available".into()))
     }
+    /// `gettxout <txid> <n> true`: whether a deposit's input coin is still unspent, its spends in
+    /// the mempool counted. `txid` in transaction (internal) byte order. The default: unspent.
+    fn coin_unspent(&self, _txid: &[u8; 32], _index: u32) -> Result<bool, RpcError> {
+        Ok(true)
+    }
 }
 
 /// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
@@ -117,6 +122,12 @@ impl NodeRpc for Ycashd {
             return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
         }
         hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))
+    }
+
+    fn coin_unspent(&self, txid: &[u8; 32], index: u32) -> Result<bool, RpcError> {
+        let mut be = *txid;
+        be.reverse();
+        Ok(!self.0.call("gettxout", json!([hex::encode(be), index, true]))?.is_null())
     }
 
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {

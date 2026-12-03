@@ -43,6 +43,8 @@ pub struct Step {
     /// transaction).
     pub absorbed: Vec<(String, Option<bundler_core::Admit>)>,
     pub delivered: Vec<(B32, Result<crate::node::BundleReply, String>)>,
+    /// Deposits dropped because an input coin was spent elsewhere, by `nf_1`.
+    pub dropped_deposits: Vec<B32>,
 }
 
 /// The final check on a root before it leaves (System B `b2verify root`, decision C-31).
@@ -58,7 +60,11 @@ pub struct Sidecar<N, V> {
     seen: BTreeSet<String>,
     /// Roots handed to the node, with the tip they were handed at.
     delivered: BTreeMap<B32, u32>,
+    steps: u64,
 }
+
+/// Deposits' input coins are checked on every new block and every this many steps.
+pub const DEPOSIT_CHECK_STEPS: u64 = 15;
 
 /// The root of the empty exit registry (`yugen_ref::registry::Registry::default().root()`).
 pub fn empty_reg_root() -> [u8; 48] {
@@ -83,7 +89,7 @@ pub fn info_of(b: &NodeBlock) -> BlockInfo {
 
 impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V> {
     pub fn new(node: N, api: Arc<CoreApi<V>>, cfg: Config) -> Self {
-        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new() }
+        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), steps: 0 }
     }
 
     pub fn tip(&self) -> Option<u32> {
@@ -94,6 +100,10 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         let mut st = Step::default();
         self.follow(&mut st)?;
         self.absorb(&mut st)?;
+        self.steps += 1;
+        if !st.connected.is_empty() || self.steps % DEPOSIT_CHECK_STEPS == 0 {
+            self.deposits(&mut st)?;
+        }
         self.api.tick();
         self.api.pump();
         self.deliver(&mut st)?;
@@ -152,6 +162,27 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
                     let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
                     st.absorbed.push((txid, Some(r.outcome)));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops every held deposit one of whose input coins is spent (on chain or in the node's mempool):
+    /// a bundle carrying it would be refused, so the transfer leaves the candidate.
+    fn deposits(&mut self, st: &mut Step) -> Result<(), RpcError> {
+        let held: Vec<(B32, Vec<(B32, u32)>)> = self.api.with(|c, _| {
+            c.mempool.entries.values().filter(|e| !e.vin.is_empty()).map(|e| (e.nf1, e.vin.iter().map(|i| (i.prevout.txid, i.prevout.index)).collect())).collect()
+        });
+        for (nf1, coins) in held {
+            let mut spent = false;
+            for (txid, n) in coins {
+                if !self.node.coin_unspent(&txid, n)? {
+                    spent = true;
+                    break;
+                }
+            }
+            if spent && self.api.with(|c, now| c.drop_transfer(now, &nf1, bundler_core::DropReason::NullifierSpent)) {
+                st.dropped_deposits.push(nf1);
             }
         }
         Ok(())

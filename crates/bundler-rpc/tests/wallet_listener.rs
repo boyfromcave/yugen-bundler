@@ -150,3 +150,65 @@ fn in_flight_cap() {
     drop(hold);
     hd.shutdown();
 }
+
+#[test]
+fn per_client_in_flight_and_body_deadline() {
+    let (_, hd) = start(Config { per_client_inflight: 2, body_deadline: Some(Duration::from_millis(500)), ..wallet() });
+    let a = hd.addr().to_string();
+    let hold = |a: &str| {
+        let mut s = TcpStream::connect(a).unwrap();
+        s.write_all(format!("POST / HTTP/1.1\r\nHost: {a}\r\nContent-Length: 100000\r\n\r\n{{").as_bytes()).unwrap();
+        s
+    };
+    // Two slow bodies hold this client's two slots; a third request is refused at once.
+    let (h1, h2) = (hold(&a), hold(&a));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), "").0, 429);
+    drop((h1, h2));
+    std::thread::sleep(Duration::from_millis(200));
+    // A body sent too slowly is cut off at the deadline.
+    let mut s = TcpStream::connect(&a).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(format!("POST / HTTP/1.1\r\nHost: {a}\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    for _ in 0..4 {
+        let _ = s.write_all(&[b' '; 20_000]);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let _ = s.write_all(&[b' '; 20_000]);
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"), "{}", String::from_utf8_lossy(&buf));
+    hd.shutdown();
+}
+
+#[test]
+fn network_aggregate_limit() {
+    // Client burst 1, network burst 8: nine addresses of one /24 get eight requests between them.
+    let rate = RateLimit { per_sec: 0.0, burst: 1.0, submit_cost: 1.0 };
+    let (_, hd) = start(Config { rate: Some(rate), trust_forwarded: true, ..wallet() });
+    let a = hd.addr().to_string();
+    let q = |ip: &str| call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), &format!("X-Forwarded-For: {ip}\r\n")).0;
+    let got: Vec<u16> = (1..=9).map(|i| q(&format!("198.51.100.{i}"))).collect();
+    assert_eq!(got, vec![200, 200, 200, 200, 200, 200, 200, 200, 429]);
+    // Another network is not affected; nor is another /48 for IPv6.
+    assert_eq!(q("203.0.113.1"), 200);
+    let v6: Vec<u16> = (1..=9).map(|i| q(&format!("2001:db8:1:{i}::1"))).collect();
+    assert_eq!(v6.last(), Some(&429));
+    assert_eq!(q("2001:db8:2::1"), 200);
+    hd.shutdown();
+}
+
+#[test]
+fn refusal_costs_and_releases_the_pending_slot() {
+    let rate = RateLimit { per_sec: 0.0, burst: 30.0, submit_cost: 10.0 };
+    let (_, hd) = start(Config { rate: Some(rate), pending_per_client: 1, ..wallet() });
+    let a = hd.addr().to_string();
+    // A refused submission (too short for the mock: malformed) costs 10 + 10 tokens and frees its slot.
+    let (st, v) = call(&a, "submittransfer", json!([{"route":"leaf","tx":"00"}]), "");
+    assert_eq!((st, v["result"]["accepted"].clone()), (200, json!(false)));
+    // The slot is free: a good one is taken (10 more tokens: 30 spent).
+    assert_eq!(call(&a, "submittransfer", leaf(0x61), "").1["result"]["accepted"], true);
+    // Nothing left.
+    assert_eq!(call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), "").0, 429);
+    hd.shutdown();
+}

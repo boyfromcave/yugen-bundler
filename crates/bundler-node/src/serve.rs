@@ -8,9 +8,7 @@ use bundler_core::{DepositCheck, ProofVerifier, Source, System, TaskKind, B32};
 use bundler_proto::{Route, TransferRefusal};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use bundler_proto::{codes, ApiError, BundleInputs, BundleNotices, BundleTemplate, BundlerApi, Bytes, CandidateBundle, Hash32, SubmitTransfer, SubmitTransferReply, SubmitWork, SubmitWorkReply, TemplateRequest, TransferStatus};
-use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
-use std::hash::BuildHasher;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use yugen_ref::bundle::DepositInput;
@@ -60,12 +58,16 @@ pub struct NodeFed<V, N> {
     pub node: N,
     pub max_checks: usize,
     checks: AtomicUsize,
-    /// Transactions the node refused for good (bad proof, malformed), by a keyed hash of their
-    /// bytes: the same bytes again are answered from here, without a node check (open wallet
-    /// route, decision record docs/open-wallet-route.md).
-    refused: Mutex<HashMap<u64, (TransferRefusal, Instant)>>,
-    hasher: RandomState,
+    /// Transactions the node refused for good (bad proof, malformed), by their `nf_1` and the
+    /// digest of their bytes: the same transaction again is answered from here, without a node
+    /// check (open wallet route, decision record docs/open-wallet-route.md). Keyed by both, so a
+    /// bad transaction carrying someone else's `nf_1` never blocks that one's good transaction.
+    /// Least recently refused out first.
+    refused: Mutex<(HashMap<Key, (TransferRefusal, Instant)>, VecDeque<Key>)>,
 }
+
+/// A refusal memo key: `nf_1` and the SHAKE256 digest of the transaction bytes and route.
+type Key = (B32, B32);
 
 /// Refusals remembered at most, and for how long.
 pub const REFUSED_MAX: usize = 4096;
@@ -73,34 +75,39 @@ pub const REFUSED_TTL: Duration = Duration::from_secs(600);
 
 impl<V, N> NodeFed<V, N> {
     pub fn new(api: Arc<CoreApi<V>>, node: N) -> Self {
-        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), refused: Mutex::default(), hasher: RandomState::new() }
+        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), refused: Mutex::default() }
     }
 
-    fn known_refusal(&self, key: u64) -> Option<TransferRefusal> {
+    fn known_refusal(&self, key: &Key) -> Option<TransferRefusal> {
         let mut r = self.refused.lock().unwrap();
-        match r.get(&key) {
+        match r.0.get(key) {
             Some((why, at)) if at.elapsed() < REFUSED_TTL => Some(*why),
             Some(_) => {
-                r.remove(&key);
+                r.0.remove(key);
                 None
             }
             None => None,
         }
     }
 
-    fn remember_refusal(&self, key: u64, why: TransferRefusal) {
+    fn remember_refusal(&self, key: Key, why: TransferRefusal) {
         // Only refusals that the same bytes can never overcome.
         if !matches!(why, TransferRefusal::BadProof | TransferRefusal::Malformed | TransferRefusal::WrongRoute) {
             return;
         }
         let mut r = self.refused.lock().unwrap();
-        if r.len() >= REFUSED_MAX {
-            r.retain(|_, (_, at)| at.elapsed() < REFUSED_TTL);
-            if r.len() >= REFUSED_MAX {
-                r.clear();
+        let (map, order) = &mut *r;
+        while map.len() >= REFUSED_MAX {
+            match order.pop_front() {
+                Some(old) => {
+                    map.remove(&old);
+                }
+                None => break,
             }
         }
-        r.insert(key, (why, Instant::now()));
+        if map.insert(key, (why, Instant::now())).is_none() {
+            order.push_back(key);
+        }
     }
 }
 
@@ -117,7 +124,9 @@ pub fn refusal_of(code: i64, message: &str) -> TransferRefusal {
         "wrong-route" => TransferRefusal::WrongRoute,
         "fee-too-low" => TransferRefusal::FeeTooLow,
         "anchor-window" => TransferRefusal::AnchorWindow,
-        "spent" | "deposit-unconfirmed" => TransferRefusal::Spent,
+        // A deposit's input not yet confirmed: temporary, the wallet waits and submits again.
+        "deposit-unconfirmed" => TransferRefusal::Busy,
+        "spent" => TransferRefusal::Spent,
         "conflict" | "duplicate" => TransferRefusal::Conflict,
         "bad-proof" => TransferRefusal::BadProof,
         "capacity" => TransferRefusal::Capacity,
@@ -152,8 +161,10 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             return reply(nf1, true, Some(TransferRefusal::Duplicate));
         }
         // The same bytes refused for good before: that answer, without asking the node again.
-        let key = self.hasher.hash_one((name, &raw));
-        if let Some(why) = self.known_refusal(key) {
+        let mut digest = [0u8; 32];
+        yugen_ref::hash::shake256(&[name.as_bytes(), &raw], &mut digest);
+        let key = (nf1, digest);
+        if let Some(why) = self.known_refusal(&key) {
             return reply(nf1, false, Some(why));
         }
         if self.checks.fetch_add(1, Ordering::SeqCst) >= self.max_checks {

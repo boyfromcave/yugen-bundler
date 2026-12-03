@@ -27,6 +27,20 @@ port by JSON method.
 | No amplification | replies are small fixed-shape JSON; one request makes at most one node call; nothing is forwarded or relayed for an unchecked transfer | by construction | |
 | Proxy rate limit | per client IP at the proxy too (ycash-infra) | ycash-infra | module test |
 
+## Review fixes (2026-12-03)
+
+| Item | Change | Test |
+|---|---|---|
+| B1 slowloris | at most 2 requests in flight per client (`per_client_inflight`), 429 beyond; the body must arrive within 30 s, checked between reads (408) | `per_client_in_flight_and_body_deadline` |
+| B2 rate table | a full table drops idle buckets, then the least recently used one (new clients are never locked out); every request also spends from its network's bucket (IPv6 /48, IPv4 /24, 8 clients' worth) | `network_aggregate_limit` |
+| B3 check fairness | one `submittransfer` in flight per client, so one client holds at most one node-check slot; a refused submission costs `submit_cost` again; the refusal memo is keyed by `nf_1` and the SHAKE256 of the bytes (a bad transaction with someone else's `nf_1` never answers for theirs) and evicts least recently refused | `refusal_costs_and_releases_the_pending_slot`, `same_nf1_other_bytes_is_checked_again` |
+| B4 | `deposit-unconfirmed` maps to `busy` (temporary), not `spent` | `node_refusal_is_mapped` |
+| B5 pending race | a pending slot is reserved atomically (statuses read with no lock held, then check-and-reserve under one lock) and filled or released after the call | `pending_cap_per_client`, `refusal_costs_and_releases_the_pending_slot` |
+| B6 spent deposit input | the sidecar checks held deposits' input coins (`gettxout … true`) on every block and every 15 steps; a spent one is dropped and every node holding it (and above it) dies (`DeadReason::Invalid`), the other transfers are bundled again | `deposit_with_a_spent_input_leaves_the_candidate` |
+
+A node check still runs to its end when its client disconnects (the node call is blocking); the
+one-submission-per-client rule bounds what that costs.
+
 ## Options considered
 
 1. **Open the existing listener without auth.** Rejected: exposes `getbundletemplate`,
