@@ -64,7 +64,7 @@ pub fn submission(b: &Bundler<MockVerifier>, t: &Transfer, proof_len: usize) -> 
 }
 
 pub fn applied(t: &Transfer) -> AppliedTransfer {
-    AppliedTransfer { nf: t.nf, cm: t.cm }
+    AppliedTransfer { nf: t.nf, cm: t.cm, txid: [0; 32] }
 }
 
 /// A `TX_PQPKH` payout script (§15.2) for prover `i`.

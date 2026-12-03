@@ -126,6 +126,8 @@ pub struct Mempool {
     pub by_nf: BTreeMap<Nf, Nf>,
     /// Transfers a block applied, kept for the reorg cache: `(height, entry)`.
     pub mined: BTreeMap<Nf, (u32, Entry)>,
+    /// The txid that applied each entry of `mined` (the bundle's for a bundled transfer).
+    pub mined_txid: BTreeMap<Nf, B32>,
     /// Tombstones: `(reason, height)`.
     pub dropped: BTreeMap<Nf, (DropReason, u32)>,
     /// Nullifiers spent on chain since the cache horizon: nullifier -> height.
@@ -384,6 +386,7 @@ impl Mempool {
                         self.by_nf.remove(&n);
                     }
                     self.mined.insert(nf1, (h, e));
+                    self.mined_txid.insert(nf1, a.txid);
                     mined.push(nf1);
                 } else {
                     self.remove(&nf1, DropReason::NullifierSpent, h);
@@ -409,6 +412,8 @@ impl Mempool {
         }
         let keep = h.saturating_sub(cfg.reorg_cache_blocks);
         self.mined.retain(|_, (mh, _)| *mh >= keep);
+        let kept = &self.mined;
+        self.mined_txid.retain(|k, _| kept.contains_key(k));
         self.dropped.retain(|_, (_, dh)| *dh >= keep);
         self.spent.retain(|_, sh| *sh >= keep);
         while self.proof_cache.front().is_some_and(|x| x.0 < keep) {
@@ -426,6 +431,7 @@ impl Mempool {
         let mut returned = Vec::new();
         for nf1 in back {
             let (_, mut e) = self.mined.remove(&nf1).unwrap();
+            self.mined_txid.remove(&nf1);
             if e.transfer.nf.iter().any(|n| self.by_nf.contains_key(n)) {
                 continue; // a conflicting transfer took its place meanwhile: first seen stays
             }

@@ -8,6 +8,7 @@
 //! resolves to. [`build`] writes that envelope; [`leaf_expiry`] and [`bundle_expiry`] compute it.
 
 use bundler_core::mempool::{Submission, WalletProofs};
+use yugen_ref::bundle::{DepositInput, Outpoint};
 use yugen_ref::transfer::{Transfer, FLAG_VB};
 
 pub const YUGEN_VERSION_GROUP_ID: u32 = 0x59474e47;
@@ -83,18 +84,42 @@ pub struct LeafTx {
 }
 
 /// Parses a Yugen leaf transaction. `Err(NotYugen)` for any other transaction (the caller skips it),
-/// `Err(LeafDeposit)` for a deposit (it stays a leaf).
+/// `Err(LeafDeposit)` for a deposit (it stays a leaf: its scriptSigs sign the ZIP-243 digest).
 pub fn parse(tx: &[u8]) -> Result<LeafTx, TxError> {
+    let (p, _) = parse_any(tx)?;
+    if p.transfer.value_balance < 0 {
+        return Err(TxError::LeafDeposit);
+    }
+    Ok(p)
+}
+
+/// Parses a deposit submitted to the bundler (`submittransfer` route `deposit`, decision record
+/// yugen-bundler-first rule 2): the leaf envelope whose input scriptSigs sign `dep_sighash` (spec
+/// §15.5). The submission carries the record `transfer || vout || vin`. `Err(Transfer)` when the
+/// transaction is not a deposit (`value_balance >= 0`) or has no input.
+pub fn parse_deposit(tx: &[u8]) -> Result<LeafTx, TxError> {
+    let (mut p, vin) = parse_any(tx)?;
+    if p.transfer.value_balance >= 0 || vin.is_empty() {
+        return Err(TxError::Transfer);
+    }
+    p.submission.vin = vin;
+    Ok(p)
+}
+
+fn parse_any(tx: &[u8]) -> Result<(LeafTx, Vec<DepositInput>), TxError> {
     let mut r = Rd(tx);
     let header = r.u32()?;
     if header != (4 | 0x8000_0000) || r.u32()? != YUGEN_VERSION_GROUP_ID {
         return Err(TxError::NotYugen);
     }
     let n_vin = r.cs()?;
+    let mut vin = Vec::new();
     for _ in 0..n_vin {
-        r.take(32 + 4)?;
-        r.var()?;
-        r.take(4)?;
+        let txid: [u8; 32] = r.take(32)?.try_into().unwrap();
+        let index = r.u32()?;
+        let script_sig = r.var()?.to_vec();
+        r.take(4)?; // nSequence: not part of a record (§15.1)
+        vin.push(DepositInput { prevout: Outpoint { txid, index }, script_sig });
     }
     let vout_start = tx.len() - r.0.len();
     let n_vout = r.cs()?;
@@ -114,16 +139,43 @@ pub fn parse(tx: &[u8]) -> Result<LeafTx, TxError> {
         return Err(TxError::Trailing);
     }
     let transfer = Transfer::decode(&tbytes).map_err(|_| TxError::Transfer)?;
-    if transfer.value_balance < 0 {
-        return Err(TxError::LeafDeposit);
-    }
-    // A withdrawal's outputs are its record's `vout`, byte for byte (the transfer hash covers them,
-    // §7.3); a leaf without VB has no transparent part (§7.9 rule 1a). Neither has inputs in a record.
+    // A withdrawal's (or deposit's) outputs are its record's `vout`, byte for byte (the transfer hash
+    // covers them, §7.3); a leaf without VB has no transparent part (§7.9 rule 1a).
     let vout = (transfer.flags() & FLAG_VB != 0).then_some(vout);
     if vout.is_none() && (n_vin != 0 || n_vout != 0) {
         return Err(TxError::Transfer);
     }
-    Ok(LeafTx { transfer, submission: Submission { transfer: tbytes, vout, vin: vec![], proofs: WalletProofs { a, b } } })
+    Ok((LeafTx { transfer, submission: Submission { transfer: tbytes, vout, vin: vec![], proofs: WalletProofs { a, b } } }, vin))
+}
+
+/// Builds a leaf envelope with transparent parts: `vin` as (prevout, scriptSig) with sequence
+/// 0xffffffff, `vout` the serialized output vector (with its count). Tests and tools.
+pub fn build_with(vin: &[DepositInput], vout: &[u8], transfer: &[u8], proof_a: &[u8], proof_b: &[u8], expiry_height: u32) -> Vec<u8> {
+    let mut o = Vec::new();
+    o.extend_from_slice(&(4u32 | 0x8000_0000).to_le_bytes());
+    o.extend_from_slice(&YUGEN_VERSION_GROUP_ID.to_le_bytes());
+    write_cs(&mut o, vin.len() as u64);
+    for i in vin {
+        o.extend_from_slice(&i.prevout.txid);
+        o.extend_from_slice(&i.prevout.index.to_le_bytes());
+        write_cs(&mut o, i.script_sig.len() as u64);
+        o.extend_from_slice(&i.script_sig);
+        o.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    if vout.is_empty() {
+        o.push(0);
+    } else {
+        o.extend_from_slice(vout);
+    }
+    o.extend_from_slice(&0u32.to_le_bytes());
+    o.extend_from_slice(&expiry_height.to_le_bytes());
+    o.extend_from_slice(&[0; 8]);
+    o.extend_from_slice(&[0, 0, 0]);
+    for v in [transfer, proof_a, proof_b] {
+        write_cs(&mut o, v.len() as u64);
+        o.extend_from_slice(v);
+    }
+    o
 }
 
 /// The expiry height of a leaf transaction without a transparent input (§7.9 rule 1a):

@@ -46,6 +46,7 @@ enum TransferRefusal {
   REFUSAL_BAD_PROOF = 7;
   REFUSAL_DUPLICATE = 8;
   REFUSAL_BUSY = 9;
+  REFUSAL_CAPACITY = 10;        // temporary: pool value cap or note tree full; the wallet retries
 }
 
 message SubmitTransferReply {

@@ -296,7 +296,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
         let (transfer, proof_a, proof_b) = match req {
             // DIFF: the core does not parse transactions. The node takes a leaf transaction through
             // `sendrawtransaction`, and hands the core its leaf transfer with `Bundler::submit_transfer`.
-            wire::SubmitTransfer::Leaf { .. } => return Err(ApiError::new(wire::codes::INVALID_PARAMS, "route leaf: the node decodes the transaction and submits its leaf transfer to the bundler core")),
+            wire::SubmitTransfer::Leaf { .. } | wire::SubmitTransfer::Deposit { .. } => return Err(ApiError::new(wire::codes::INVALID_PARAMS, "routes leaf and deposit: the node decodes the transaction and submits its transfer to the bundler core")),
             wire::SubmitTransfer::Bundle { transfer, proof_a, proof_b } => (transfer.0, proof_a.0, proof_b.0),
         };
         let refuse = |nf1: Option<Nf>, r| wire::SubmitTransferReply { nf1: Hash32(nf1.unwrap_or([0; 32])), route: wire::Route::Bundle, accepted: false, reason: Some(r) };
@@ -310,29 +310,18 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
             b.poll(now);
             r
         });
-        let reason = match r.outcome {
-            Admit::Accepted { .. } => None,
-            Admit::AlreadyHeld => Some(wire::TransferRefusal::Duplicate),
-            Admit::Refused(x) => Some(match x {
-                Refusal::Malformed | Refusal::Deposit => wire::TransferRefusal::Malformed,
-                Refusal::WrongRoute => wire::TransferRefusal::WrongRoute,
-                Refusal::FeeTooLow => wire::TransferRefusal::FeeTooLow,
-                Refusal::AnchorWindow => wire::TransferRefusal::AnchorWindow,
-                Refusal::Spent => wire::TransferRefusal::Spent,
-                Refusal::Conflict => wire::TransferRefusal::Conflict,
-                Refusal::BadProof => wire::TransferRefusal::BadProof,
-            }),
-        };
+        let reason = admit_reason(r.outcome);
         Ok(wire::SubmitTransferReply { nf1: Hash32(r.nf1.unwrap_or([0; 32])), route: wire::Route::Bundle, accepted: r.accepted(), reason })
     }
 
     fn transfer_status(&self, nf1: &Hash32) -> Result<wire::TransferStatus, ApiError> {
-        Ok(match self.with(|b, _| b.status(&nf1.0)) {
+        let (status, txid) = self.with(|b, _| (b.status(&nf1.0), b.mempool.mined_txid.get(&nf1.0).copied()));
+        Ok(match status {
             TransferStatus::Unknown => wire::TransferStatus::Unknown,
             TransferStatus::Announced | TransferStatus::Pending => wire::TransferStatus::Pending,
             TransferStatus::InCandidate => wire::TransferStatus::InBundleCandidate,
-            // DIFF: the core is not told transaction ids; the node fills `txid`.
-            TransferStatus::Mined { height } => wire::TransferStatus::Mined { height, txid: Hash32([0; 32]) },
+            // The txid the node reported for the block's transfer (the bundle's for a bundled one).
+            TransferStatus::Mined { height } => wire::TransferStatus::Mined { height, txid: Hash32(txid.unwrap_or([0; 32])) },
             TransferStatus::Dropped(r) => wire::TransferStatus::Dropped {
                 reason: match r {
                     DropReason::Expired => wire::DropReason::Expired,
@@ -498,4 +487,21 @@ fn leaf_public_bytes<V: ProofVerifier + DepositCheck>(b: &Bundler<V>, l: &crate:
     let r = &l.rec;
     let (public, lpi) = statement::leaf_public(&r.transfer, r.vout.as_deref().unwrap_or_default(), &r.anchor, b.cfg.branch_id, b.cfg.network, mode);
     (lpi == l.lpi).then(|| yugen_ref::bundle::leaf_pi_bytes(&public))
+}
+
+/// The wire reason for the core's admission outcome (`None`: accepted).
+pub fn admit_reason(a: Admit) -> Option<wire::TransferRefusal> {
+    match a {
+        Admit::Accepted { .. } => None,
+        Admit::AlreadyHeld => Some(wire::TransferRefusal::Duplicate),
+        Admit::Refused(x) => Some(match x {
+            Refusal::Malformed | Refusal::Deposit => wire::TransferRefusal::Malformed,
+            Refusal::WrongRoute => wire::TransferRefusal::WrongRoute,
+            Refusal::FeeTooLow => wire::TransferRefusal::FeeTooLow,
+            Refusal::AnchorWindow => wire::TransferRefusal::AnchorWindow,
+            Refusal::Spent => wire::TransferRefusal::Spent,
+            Refusal::Conflict => wire::TransferRefusal::Conflict,
+            Refusal::BadProof => wire::TransferRefusal::BadProof,
+        }),
+    }
 }

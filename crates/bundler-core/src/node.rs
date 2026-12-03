@@ -33,6 +33,8 @@ pub enum DeadReason {
     ChildDead,
     /// It was in a mined bundle: its records are paid.
     Mined,
+    /// One of its records can no longer be mined (a deposit's input coin was spent elsewhere).
+    Invalid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -397,7 +397,7 @@ impl<'a> Sim<'a> {
                 self.rep.max_depth = self.rep.max_depth.max(c.depth);
                 for (nf, cm, _) in &c.leaves {
                     if self.applied.insert(nf[0]) {
-                        applied.push(AppliedTransfer { nf: *nf, cm: *cm });
+                        applied.push(AppliedTransfer { nf: *nf, cm: *cm, txid: [0; 32] });
                         let tx = &mut self.txs[self.by_nf[&nf[0]]];
                         tx.confirmed_ms = Some(self.now);
                     } else {

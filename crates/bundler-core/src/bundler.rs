@@ -605,6 +605,33 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
 
     // ---------------------------------------------------------------- mempool
 
+    /// Drops a held transfer that can no longer be mined (a deposit whose input coin was spent
+    /// elsewhere): out of the mempool with a tombstone, its nodes no longer live, the candidate
+    /// recomputed without it. False when it was not held.
+    pub fn drop_transfer(&mut self, now: Ms, nf1: &Nf, why: DropReason) -> bool {
+        let h = self.chain.tip;
+        if self.mempool.remove(nf1, why, h).is_none() {
+            return false;
+        }
+        self.uncovered.remove(nf1);
+        self.events.push(Event::TransferDropped { nf1: *nf1, reason: why });
+        // Every node holding it, and every node above one, is a bundle that would be refused: they
+        // die (ancestors first, so none inherits it); the other transfers go back to be bundled again.
+        let holders: Vec<NodeId> = self.nodes.values().filter(|n| !matches!(n.state, NodeState::Dead(_)) && n.leaves.iter().any(|l| &l.nf1 == nf1)).map(|n| n.id).collect();
+        for id in holders {
+            let mut chain = vec![id];
+            while let Some(p) = chain.last().and_then(|x| self.nodes.get(x)).and_then(|n| n.parent) {
+                chain.push(p);
+            }
+            for x in chain.into_iter().rev() {
+                self.kill(x, DeadReason::Invalid);
+            }
+        }
+        self.refresh_liveness();
+        self.recompute_candidate(now);
+        true
+    }
+
     /// `submittransfer` (TP-2): a pending transfer or a leaf transfer with its two wallet proofs.
     pub fn submit_transfer(&mut self, now: Ms, s: Submission, from: Source) -> SubmitResult {
         let cfg = self.cfg.clone();

@@ -14,6 +14,9 @@ pub struct NodeBlock {
     pub hash: B32,
     pub root_after: [u8; 48],
     pub transfers: Vec<Transfer>,
+    /// The txid of each of `transfers` as the node prints it (a bundled transfer's is the bundle's); zero
+    /// where the node gives none.
+    pub txids: Vec<B32>,
     /// `bstmt` of every bundle the block holds (proposed field `bundles`; empty while absent).
     pub bundles: Vec<B32>,
     /// The exit registry root after the block (`reg_root`); `None` while the node does not report it,
@@ -44,6 +47,22 @@ pub trait NodeRpc {
     fn raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>, RpcError>;
     /// `submitbundle {"tx", "proofs": [A, B]}` (the node interface, "N: M2", ycash6 `3c5c5736c`).
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError>;
+    /// `yugen_checktransfer [{"tx":hex,"route":"leaf"|"deposit"}]` (decision record
+    /// yugen-bundler-first rule 3): the node's admission checks for a submitted transfer, without
+    /// entering it in the mempool. `Ok(nf1)` when it passes; a refusal is `Err(RpcError::Node(code,
+    /// reason))`. The default (an older node) refuses every submission as busy.
+    fn check_transfer(&self, _tx: &[u8], _route: &str) -> Result<B32, RpcError> {
+        Err(RpcError::Io("yugen_checktransfer not available".into()))
+    }
+    /// [`NodeRpc::check_transfer`] with its own deadline (the open wallet route's shorter one).
+    fn check_transfer_within(&self, tx: &[u8], route: &str, _timeout: std::time::Duration) -> Result<B32, RpcError> {
+        self.check_transfer(tx, route)
+    }
+    /// `gettxout <txid> <n> true`: whether a deposit's input coin is still unspent, its spends in
+    /// the mempool counted. `txid` in transaction (internal) byte order. The default: unspent.
+    fn coin_unspent(&self, _txid: &[u8; 32], _index: u32) -> Result<bool, RpcError> {
+        Ok(true)
+    }
 }
 
 /// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
@@ -73,15 +92,16 @@ impl NodeRpc for Ycashd {
         let mut hash: B32 = hexv(&v["hash"]).ok_or_else(|| bad("hash"))?;
         hash.reverse();
         let root_after = hexv(&v["root_after"]).unwrap_or([0; 48]);
-        let mut transfers = vec![];
+        let (mut transfers, mut txids) = (vec![], vec![]);
         for t in v["transfers"].as_array().into_iter().flatten() {
             let b = hex::decode(t["transfer"].as_str().unwrap_or("")).map_err(|_| bad("transfer"))?;
             transfers.push(Transfer::decode(&b).map_err(|_| bad("transfer"))?);
+            txids.push(hexv::<32>(&t["txid"]).unwrap_or([0; 32]));
         }
         // B-RPC-2 lists each bundle as an object with its `stmt`; a bare hex string is read too.
         let bundles = v["bundles"].as_array().into_iter().flatten().filter_map(|b| hexv::<32>(b).or_else(|| hexv::<32>(&b["stmt"]))).collect();
         let reg_root = hexv(&v["reg_root"]);
-        Ok(NodeBlock { height, hash, root_after, transfers, bundles, reg_root })
+        Ok(NodeBlock { height, hash, root_after, transfers, txids, bundles, reg_root })
     }
 
     fn mempool(&self) -> Result<Vec<String>, RpcError> {
@@ -98,6 +118,31 @@ impl NodeRpc for Ycashd {
         }
     }
 
+    fn check_transfer(&self, tx: &[u8], route: &str) -> Result<B32, RpcError> {
+        // The node verifies both wallet proofs (and a deposit's scripts) before it answers.
+        let c = Client { timeout: self.0.timeout.max(CHECK_TRANSFER_TIMEOUT), ..self.0.clone() };
+        let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route}]))?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
+        }
+        hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))
+    }
+
+    fn check_transfer_within(&self, tx: &[u8], route: &str, timeout: std::time::Duration) -> Result<B32, RpcError> {
+        let c = Client { timeout, ..self.0.clone() };
+        let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route}]))?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
+        }
+        hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))
+    }
+
+    fn coin_unspent(&self, txid: &[u8; 32], index: u32) -> Result<bool, RpcError> {
+        let mut be = *txid;
+        be.reverse();
+        Ok(!self.0.call("gettxout", json!([hex::encode(be), index, true]))?.is_null())
+    }
+
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {
         // The envelope (spec 0.5.4, rule B1a): expiry from the field's first anchor table entry at the next block.
         let (tip, _) = self.info()?;
@@ -110,6 +155,9 @@ impl NodeRpc for Ycashd {
         submit_reply(c.call("submitbundle", json!([{"tx": hex::encode(tx), "proofs": [hex::encode(&b.proof_a.0), hex::encode(&pb)]}])))
     }
 }
+
+/// Read/write timeout for `yugen_checktransfer` (both wallet proofs verified on a ~1.4 MB body).
+pub const CHECK_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Read/write timeout for `submitbundle` (900 s): the node runs the full System B check on a ~2 MB
 /// body before replying; a short timeout (EAGAIN) made the bundler retry a bundle already accepted.

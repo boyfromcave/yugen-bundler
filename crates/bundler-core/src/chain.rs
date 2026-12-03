@@ -10,6 +10,9 @@ use yugen_ref::{params, transfer};
 pub struct AppliedTransfer {
     pub nf: [Nf; 2],
     pub cm: [B48; 2],
+    /// The transaction that applied it (the leaf's, or the bundle's), as the node prints it; zero when
+    /// not known.
+    pub txid: B32,
 }
 
 /// A connected block, as the node reports it.

@@ -62,7 +62,8 @@ impl BundlerApi for MockApi {
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
         let (nf1, route) = match &req {
             SubmitTransfer::Leaf { tx } if tx.0.len() >= 32 => (mock_nf1(&tx.0), Route::Leaf),
-            SubmitTransfer::Leaf { tx } => {
+            SubmitTransfer::Deposit { tx } if tx.0.len() >= 32 => (mock_nf1(&tx.0), Route::Deposit),
+            SubmitTransfer::Leaf { tx } | SubmitTransfer::Deposit { tx } => {
                 let mut h = [0u8; 32];
                 h[..tx.0.len()].copy_from_slice(&tx.0);
                 return Ok(SubmitTransferReply { nf1: Hash32(h), route: Route::Leaf, accepted: false, reason: Some(TransferRefusal::Malformed) });
