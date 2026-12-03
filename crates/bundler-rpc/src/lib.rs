@@ -432,6 +432,10 @@ trait HttpReq {
     fn body_len(&self) -> Option<usize>;
     fn reader(&mut self) -> &mut dyn Read;
     fn respond(self, status: u16, body: Value);
+    /// Whether the client's in-flight slot was already taken (by its socket peer, before the head).
+    fn counted(&self) -> bool {
+        false
+    }
 }
 
 impl HttpReq for tiny_http::Request {
@@ -490,8 +494,27 @@ struct OwnReq {
     headers: Vec<(String, String)>,
     peer: Option<IpAddr>,
     len: Option<usize>,
-    body: std::io::Take<std::io::BufReader<std::net::TcpStream>>,
+    body: std::io::Take<std::io::BufReader<Deadline>>,
     out: std::net::TcpStream,
+    counted: bool,
+}
+
+/// A socket reader with a total deadline: each read waits at most until `end` (a client that drips
+/// its head a byte at a time is cut off there, not reset by every byte).
+struct Deadline {
+    s: std::net::TcpStream,
+    end: std::rc::Rc<std::cell::Cell<Instant>>,
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.end.get().saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline"));
+        }
+        self.s.set_read_timeout(Some(left))?;
+        self.s.read(buf)
+    }
 }
 
 impl HttpReq for OwnReq {
@@ -512,6 +535,9 @@ impl HttpReq for OwnReq {
     }
     fn respond(mut self, status: u16, body: Value) {
         write_reply(&mut self.out, status, &body.to_string());
+    }
+    fn counted(&self) -> bool {
+        self.counted
     }
 }
 
@@ -539,11 +565,12 @@ const HEAD_MAX: u64 = 16 * 1024;
 
 /// Reads the request head off `stream`; None on a timeout, a closed or malformed head.
 /// A parsed request head: POST or not, the headers, the reader positioned at the body.
-type Head = (bool, Vec<(String, String)>, std::io::BufReader<std::net::TcpStream>);
+type Head = (bool, Vec<(String, String)>, std::io::BufReader<Deadline>);
 
-fn read_head(stream: &std::net::TcpStream) -> Option<Head> {
+/// Reads the request head before `end`.
+fn read_head(stream: &std::net::TcpStream, end: std::rc::Rc<std::cell::Cell<Instant>>) -> Option<Head> {
     use std::io::BufRead;
-    let mut r = std::io::BufReader::new(stream.try_clone().ok()?);
+    let mut r = std::io::BufReader::new(Deadline { s: stream.try_clone().ok()?, end });
     let mut head = (&mut r).take(HEAD_MAX);
     let mut line = String::new();
     head.read_line(&mut line).ok()?;
@@ -591,18 +618,37 @@ fn serve_own(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Resu
             }
             let (api, cfg, inflight, guards) = (api.clone(), cfg.clone(), inflight.clone(), guards.clone());
             std::thread::spawn(move || {
-                if let Some((post, headers, r)) = read_head(&stream) {
+                let peer = stream.peer_addr().ok().map(|a| client_key(a.ip()));
+                // Without a proxy in front the socket peer is the client: its in-flight slot is
+                // taken before the head is read, so one address cannot hold many sockets in it.
+                let pre = match peer {
+                    Some(ip) if !cfg.trust_forwarded && cfg.per_client_inflight > 0 => match guards.enter(ip, cfg.per_client_inflight, false) {
+                        Some(a) => Some(a),
+                        None => {
+                            write_reply(&mut stream, 429, "\"too many requests in flight\"");
+                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        }
+                    },
+                    _ => None,
+                };
+                // The whole head within the read timeout from accept; then the body gets the body
+                // deadline (or the read timeout again) from there.
+                let rt = cfg.read_timeout.unwrap_or(Duration::from_secs(10));
+                let end = std::rc::Rc::new(std::cell::Cell::new(Instant::now() + rt));
+                if let Some((post, headers, r)) = read_head(&stream, end.clone()) {
+                    end.set(Instant::now() + cfg.body_deadline.unwrap_or(rt).max(rt));
                     let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Length")).and_then(|(_, v)| v.parse::<usize>().ok());
-                    let peer = stream.peer_addr().ok().map(|a| a.ip());
                     match (len, stream.try_clone()) {
                         (None, Ok(mut out)) if post => write_reply(&mut out, 411, "\"Content-Length required\""),
                         (_, Ok(out)) => {
                             let body = r.take(len.unwrap_or(0) as u64);
-                            handle(OwnReq { post, headers, peer, len, body, out }, &*api, &cfg, &guards);
+                            handle(OwnReq { post, headers, peer, len, body, out, counted: pre.is_some() }, &*api, &cfg, &guards);
                         }
                         _ => {}
                     }
                 }
+                drop(pre);
                 inflight.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -647,7 +693,7 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
     // At most `per_client_inflight` requests of one client at once: one client cannot hold every
     // request thread with slow bodies.
     let _active = match client {
-        Some(ip) if cfg.per_client_inflight > 0 => match guards.enter(ip, cfg.per_client_inflight, false) {
+        Some(ip) if cfg.per_client_inflight > 0 && !req.counted() => match guards.enter(ip, cfg.per_client_inflight, false) {
             Some(a) => Some(a),
             None => return req.respond(429, envelope(true, Value::Null, Err(limited("too many requests in flight")))),
         },

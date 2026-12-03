@@ -41,7 +41,9 @@ port by JSON method.
 **Socket timeouts (review B, 2026-12-03).** `tiny_http` sets no socket timeouts, so the wallet
 listener (`Config::read_timeout`, 10 s) is served by this crate's own minimal HTTP/1.1 server: one
 request a connection, `Content-Length` bodies only, every socket with a 10 s read and write
-timeout. A client that sends its headers (or half of them) and then nothing is dropped and its
+timeout and the whole head due within 10 s of accept (a client dripping its head is cut off,
+`dripped_head_is_cut_at_the_total_deadline`); without a proxy the socket peer's in-flight slot is
+taken before the head is read. A client that sends its headers (or half of them) and then nothing is dropped and its
 slot freed (`silent_after_headers_frees_the_slot`); the 30 s body deadline bounds a slow drip. The
 proxy's `read_body` (ycash-infra #87, 300 s) is a second bound, no longer the only one.
 

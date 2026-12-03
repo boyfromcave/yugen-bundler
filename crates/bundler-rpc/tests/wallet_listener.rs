@@ -240,3 +240,37 @@ fn silent_after_headers_frees_the_slot() {
     drop(half);
     hd.shutdown();
 }
+
+#[test]
+fn dripped_head_is_cut_at_the_total_deadline() {
+    // Each byte arrives well inside the read timeout, but the whole head must arrive within it
+    // from accept: a dripping client is cut off, and its in-flight slot is taken before the head,
+    // so one address cannot open more than its share of such sockets.
+    let (_, hd) = start(Config { max_inflight: 8, per_client_inflight: 1, read_timeout: Some(Duration::from_millis(600)), body_deadline: None, ..wallet() });
+    let a = hd.addr().to_string();
+    let mut drip = TcpStream::connect(&a).unwrap();
+    drip.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // This address already holds its one slot: refused before its head is read.
+    let mut s = TcpStream::connect(&a).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 429"), "{}", String::from_utf8_lossy(&buf));
+    let started = std::time::Instant::now();
+    let mut cut = false;
+    for b in b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n".iter() {
+        if drip.write_all(&[*b]).is_err() {
+            cut = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let mut rest = Vec::new();
+    let closed = matches!(drip.read_to_end(&mut rest), Ok(_)) && rest.is_empty();
+    assert!(cut || closed, "the dripping client was cut off");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The slot is free again.
+    assert_eq!(call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), "").0, 200);
+    hd.shutdown();
+}
