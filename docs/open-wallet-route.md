@@ -38,6 +38,14 @@ port by JSON method.
 | B5 pending race | a pending slot is reserved atomically (statuses read with no lock held, then check-and-reserve under one lock) and filled or released after the call | `pending_cap_per_client`, `refusal_costs_and_releases_the_pending_slot` |
 | B6 spent deposit input | the sidecar checks held deposits' input coins (`gettxout … true`) on every block and every 15 steps; a spent one is dropped and every node holding it (and above it) dies (`DeadReason::Invalid`), the other transfers are bundled again | `deposit_with_a_spent_input_leaves_the_candidate` |
 
+**Deployment requirement: the proxy's body timeout.** `tiny_http` cannot set a read timeout on
+its sockets, so a client that sends its headers and then goes silent holds a request thread until
+the connection closes; the 30 s deadline is checked only between reads. The wallet listener must
+therefore be reachable only through a proxy that ends such a request: Caddy's `read_header` (10 s)
+and `read_body` (ycash-infra sets 300 s on the bundler's proxy) close the client's connection and
+with it the upstream request, which frees the thread. The per-client cap (2) and the in-flight cap
+(16) bound what is held meanwhile.
+
 A node check still runs to its end when its client disconnects (the node call is blocking); the
 one-submission-per-client rule bounds what that costs.
 

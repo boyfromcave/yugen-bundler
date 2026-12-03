@@ -91,7 +91,7 @@ with ycash6 and kogany `yugen_checktransfer`), its error number and the `reason`
 | `conflict` | -26 | conflicts with the mempool (nullifier or input) | `conflict` |
 | `duplicate` | -27 | the transaction is already in the mempool | `conflict` |
 | `bad-proof` | -26 | proof A or B does not verify | `bad-proof` |
-| `deposit-unconfirmed` | -26 | a deposit input is not a confirmed coin (mempool-only) | `spent` |
+| `deposit-unconfirmed` | -26 | a deposit input is not a confirmed coin (mempool-only): temporary, the wallet waits for the confirmation and submits again | `busy` |
 | `deposit-coin` | -26 | a deposit input is coinbase or not P2PKH/`TX_PQPKH` | `malformed` |
 | `deposit-script` | -26 | a deposit scriptSig fails under §15.5 `dep_sighash` | `malformed` |
 | `deposit-balance` | -26 | inputs ≠ deposit + outputs (SPEC-220) | `malformed` |
