@@ -5,6 +5,7 @@
 //!
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
+//!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016]] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2]
 
 use bundler_core::api::CoreApi;
@@ -25,7 +26,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches("--").to_string();
-        if k == "no-system-a" {
+        if k == "no-system-a" || k == "wallet-trust-forwarded" {
             o.insert(k, "1".into());
             i += 1;
         } else {
@@ -89,8 +90,27 @@ fn main() {
     // yugen-bundler-first rules 2 and 3).
     let mut fed = NodeFed::new(api.clone(), Ycashd(client, activation));
     fed.max_checks = (num("checks", bundler_node::serve::CHECKS_AT_ONCE as u64) as usize).max(1);
+    let fed = Arc::new(fed);
     let rpc_cfg = bundler_rpc::Config { auth: o.get("auth").cloned(), ..Default::default() };
-    let _server = bundler_rpc::serve(&get("listen", "127.0.0.1:18240"), Arc::new(fed), rpc_cfg).unwrap_or_else(|e| die(&e.to_string()));
+    let _server = bundler_rpc::serve(&get("listen", "127.0.0.1:18240"), fed.clone(), rpc_cfg).unwrap_or_else(|e| die(&e.to_string()));
+    // The open wallet listener (decision record docs/open-wallet-route.md): `submittransfer` and
+    // `gettransferstatus` only, no credential, rate- and pending-limited per client; it shares the
+    // node-check slots with the credentialed listener.
+    let _wallet_server = o.get("wallet-listen").map(|bind| {
+        let flt = |k: &str, d: f64| get(k, &d.to_string()).parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or_else(|| die(k));
+        let def = bundler_rpc::RateLimit::default();
+        let w = bundler_rpc::Config::wallet();
+        let cfg = bundler_rpc::Config {
+            body_max: num("wallet-body-max", w.body_max as u64) as usize,
+            max_inflight: (num("wallet-inflight", w.max_inflight as u64) as usize).max(1),
+            pending_per_client: num("wallet-pending", w.pending_per_client as u64) as usize,
+            rate: Some(bundler_rpc::RateLimit { per_sec: flt("wallet-rate", def.per_sec), burst: flt("wallet-burst", def.burst), submit_cost: flt("wallet-submit-cost", def.submit_cost) }),
+            trust_forwarded: o.contains_key("wallet-trust-forwarded"),
+            ..w
+        };
+        eprintln!("wallet listener {bind}: rate {}/s burst {} submit cost {}, {} pending per client, {} in flight", flt("wallet-rate", def.per_sec), flt("wallet-burst", def.burst), flt("wallet-submit-cost", def.submit_cost), cfg.pending_per_client, cfg.max_inflight);
+        bundler_rpc::serve(bind, fed.clone(), cfg).unwrap_or_else(|e| die(&e.to_string()))
+    });
     let mut sc = Sidecar::new(node, api.clone(), sidecar::Config { per_block_max: num("per-block", 4) as usize, activation_height: activation, min_transfers: num("min-deliver-transfers", 1) as u32, ..Default::default() });
     if let Some(cfg) = b_root {
         // The root's System B top proof gets the final `b2verify root` checks before it leaves.

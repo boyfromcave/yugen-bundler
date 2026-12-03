@@ -9,12 +9,42 @@ pub mod mock;
 use bundler_proto::{codes, limits, ApiError, BundlerApi, Hash32, SubmitTransfer, SubmitWork, TaskKind, TemplateRequest};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The open wallet listener's request-body cap: one leaf or deposit transaction hex-encoded plus
+/// JSON framing. A leaf is about 1.41 MB (2.82 MB of hex); 3.5 MiB leaves room for a deposit's
+/// inputs and nothing more (decision record docs/open-wallet-route.md).
+pub const WALLET_BODY_MAX: usize = 3_670_016;
+
+/// The methods the open wallet listener serves; every other method is `-32601` there.
+pub const WALLET_METHODS: [&str; 2] = ["submittransfer", "gettransferstatus"];
+
+/// A per-client token bucket: `burst` tokens, refilled at `per_sec`. Every request costs one token
+/// before its body is read; `submittransfer` costs `submit_cost` in all.
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimit {
+    pub per_sec: f64,
+    pub burst: f64,
+    pub submit_cost: f64,
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self { per_sec: 2.0, burst: 30.0, submit_cost: 10.0 }
+    }
+}
+
+/// Clients tracked by the rate limiter at most; beyond it idle buckets are dropped, then new
+/// clients are refused until some go idle.
+pub const RATE_CLIENTS_MAX: usize = 65_536;
+/// A transfer counts toward its client's pending cap for this long at most.
+pub const PENDING_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -23,6 +53,95 @@ pub struct Config {
     pub max_inflight: usize,
     /// `user:password` for HTTP basic auth; `None` accepts every caller (tests, local sockets).
     pub auth: Option<String>,
+    /// Served methods; `None` serves all. The open wallet listener serves [`WALLET_METHODS`].
+    pub methods: Option<Vec<String>>,
+    /// Per-client rate limit (`None`: none).
+    pub rate: Option<RateLimit>,
+    /// Transfers one client may have pending (admitted, not yet mined or dropped) at once; 0: no cap.
+    pub pending_per_client: usize,
+    /// Key clients by the last `X-Forwarded-For` entry (set by the proxy in front) instead of the
+    /// socket peer. Only for a listener that the proxy alone can reach.
+    pub trust_forwarded: bool,
+}
+
+impl Config {
+    /// The open wallet listener (decision record docs/open-wallet-route.md): no credential,
+    /// [`WALLET_METHODS`] only, one transaction per body, rate- and pending-limited per client.
+    pub fn wallet() -> Self {
+        Self {
+            body_max: WALLET_BODY_MAX,
+            longpoll_max: Duration::ZERO,
+            max_inflight: 16,
+            auth: None,
+            methods: Some(WALLET_METHODS.iter().map(|m| m.to_string()).collect()),
+            rate: Some(RateLimit::default()),
+            pending_per_client: 4,
+            trust_forwarded: false,
+        }
+    }
+}
+
+/// The per-client state of a listener: rate buckets and pending transfers.
+#[derive(Default)]
+struct Guards {
+    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    pending: Mutex<HashMap<IpAddr, Vec<(Hash32, Instant)>>>,
+}
+
+/// The client key: an IPv6 address by its /64 (one host usually holds a whole /64).
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+impl Guards {
+    /// Take `cost` tokens from the client's bucket; false when it has too few (or the table is full).
+    fn take(&self, ip: IpAddr, r: &RateLimit, cost: f64) -> bool {
+        let now = Instant::now();
+        let mut b = self.buckets.lock().unwrap();
+        if !b.contains_key(&ip) && b.len() >= RATE_CLIENTS_MAX {
+            // Drop the buckets that have refilled: those clients are idle.
+            b.retain(|_, (t, at)| (*t + now.duration_since(*at).as_secs_f64() * r.per_sec) < r.burst);
+            if b.len() >= RATE_CLIENTS_MAX {
+                return false;
+            }
+        }
+        let (tokens, at) = b.entry(ip).or_insert((r.burst, now));
+        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * r.per_sec).min(r.burst);
+        *at = now;
+        if *tokens < cost {
+            return false;
+        }
+        *tokens -= cost;
+        true
+    }
+
+    /// The client's transfers still pending, after dropping those mined, dropped or too old.
+    fn pending(&self, ip: IpAddr, api: &dyn BundlerApi) -> usize {
+        let mut p = self.pending.lock().unwrap();
+        let Some(v) = p.get_mut(&ip) else { return 0 };
+        v.retain(|(nf1, at)| {
+            at.elapsed() < PENDING_TTL && matches!(api.transfer_status(nf1), Ok(bundler_proto::TransferStatus::Pending | bundler_proto::TransferStatus::InBundleCandidate))
+        });
+        let n = v.len();
+        if n == 0 {
+            p.remove(&ip);
+        }
+        n
+    }
+
+    fn add_pending(&self, ip: IpAddr, nf1: Hash32) {
+        self.pending.lock().unwrap().entry(ip).or_default().push((nf1, Instant::now()));
+    }
+}
+
+fn limited(m: &str) -> ApiError {
+    ApiError::new(codes::BUSY, m)
 }
 
 impl Default for Config {
@@ -32,6 +151,10 @@ impl Default for Config {
             longpoll_max: Duration::from_millis(limits::LONGPOLL_MAX_MS),
             max_inflight: 64,
             auth: None,
+            methods: None,
+            rate: None,
+            pending_per_client: 0,
+            trust_forwarded: false,
         }
     }
 }
@@ -65,6 +188,7 @@ pub fn serve(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Resu
     let server = Arc::new(tiny_http::Server::http(bind).map_err(|e| std::io::Error::other(e.to_string()))?);
     let addr = server.server_addr().to_ip().ok_or_else(|| std::io::Error::other("not an IP socket"))?;
     let inflight = Arc::new(AtomicUsize::new(0));
+    let guards = Arc::new(Guards::default());
     let cfg = Arc::new(cfg);
     let s = server.clone();
     let thread = std::thread::spawn(move || {
@@ -74,9 +198,9 @@ pub fn serve(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Resu
                 let _ = req.respond(tiny_http::Response::from_string("busy").with_status_code(503));
                 continue;
             }
-            let (api, cfg, inflight) = (api.clone(), cfg.clone(), inflight.clone());
+            let (api, cfg, inflight, guards) = (api.clone(), cfg.clone(), inflight.clone(), guards.clone());
             std::thread::spawn(move || {
-                handle(req, &*api, &cfg);
+                handle(req, &*api, &cfg, &guards);
                 inflight.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -98,9 +222,25 @@ fn envelope(v2: bool, id: Value, r: Result<Value, ApiError>) -> Value {
     }
 }
 
-fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config) {
+/// The client's address: the socket peer, or the proxy's last `X-Forwarded-For` entry.
+fn client_of(req: &tiny_http::Request, cfg: &Config) -> Option<IpAddr> {
+    if cfg.trust_forwarded {
+        let xff = req.headers().iter().find(|h| h.field.equiv("X-Forwarded-For"))?;
+        return xff.value.as_str().rsplit(',').next()?.trim().parse().ok().map(client_key);
+    }
+    req.remote_addr().map(|a| client_key(a.ip()))
+}
+
+fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config, guards: &Guards) {
     if *req.method() != tiny_http::Method::Post {
         return respond(req, 405, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "POST only"))));
+    }
+    let client = client_of(&req, cfg);
+    if let Some(r) = &cfg.rate {
+        // One token before the body is read; a client the proxy did not name is refused.
+        if !client.is_some_and(|ip| guards.take(ip, r, 1.0)) {
+            return respond(req, 429, envelope(true, Value::Null, Err(limited("rate-limited"))));
+        }
     }
     if let Some(auth) = &cfg.auth {
         let want = format!("Basic {}", base64(auth.as_bytes()));
@@ -131,7 +271,35 @@ fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config) {
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
     let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
     let params = obj.get("params").cloned().unwrap_or(Value::Array(vec![]));
+    if cfg.methods.as_ref().is_some_and(|m| !m.iter().any(|x| x == method)) {
+        let e = ApiError::new(codes::METHOD_NOT_FOUND, format!("unknown method {method}"));
+        return respond(req, if v2 { 200 } else { 404 }, envelope(v2, id, Err(e)));
+    }
+    let mut charged = false;
+    if method == "submittransfer" {
+        if let (Some(r), Some(ip)) = (&cfg.rate, client) {
+            if !guards.take(ip, r, (r.submit_cost - 1.0).max(0.0)) {
+                return respond(req, 429, envelope(v2, id, Err(limited("rate-limited"))));
+            }
+        }
+        if let (n @ 1.., Some(ip)) = (cfg.pending_per_client, client) {
+            if guards.pending(ip, api) >= n {
+                return respond(req, 429, envelope(v2, id, Err(limited("too many pending transfers"))));
+            }
+            charged = true;
+        }
+    }
     let result = dispatch(api, cfg, method, params);
+    if charged {
+        if let (Ok(r), Some(ip)) = (&result, client) {
+            // A new admission counts toward the client's pending cap; a duplicate does not.
+            if r["accepted"] == true && r["reason"].is_null() {
+                if let Some(nf1) = r["nf1"].as_str().and_then(Hash32::parse) {
+                    guards.add_pending(ip, nf1);
+                }
+            }
+        }
+    }
     let status = match &result {
         Err(e) if !v2 && e.code == codes::METHOD_NOT_FOUND => 404,
         Err(_) if !v2 => 500,
@@ -273,7 +441,7 @@ pub fn dispatch(api: &dyn BundlerApi, cfg: &Config, method: &str, params: Value)
 
 fn check_transfer(req: &SubmitTransfer) -> Result<(), ApiError> {
     match req {
-        SubmitTransfer::Leaf { tx } if tx.0.is_empty() => Err(bad("empty tx")),
+        SubmitTransfer::Leaf { tx } | SubmitTransfer::Deposit { tx } if tx.0.is_empty() => Err(bad("empty tx")),
         SubmitTransfer::Bundle { transfer, proof_a, proof_b } => {
             if transfer.0.len() < limits::TRANSFER_BYTES_MIN || transfer.0.len() > limits::TRANSFER_BYTES_MAX {
                 return Err(bad("transfer length out of range"));

@@ -118,6 +118,14 @@ transfer already held answers `duplicate` without a node check.
 yugen-bundler-first rule 5); a bundle-only transfer is not a transaction (spec §7.2, §7.9 rule 1)
 and a `dep_sighash`-signed deposit is not a valid one: both go only through `submittransfer`.
 
+### 2.3a The open wallet listener
+`yugen-bundlerd --wallet-listen` serves `submittransfer` and `gettransferstatus` only, with no
+credential, on its own port (the public proxy maps it to the path `/wallet`). Every other method
+is `-32601` there. A request refused by its per-client rate limit or pending-transfer cap is HTTP
+429 with error code `-43` (`BUSY`, message `rate-limited` or `too many pending transfers`): the
+wallet waits and retries, tries another bundler, or falls back (rule 5). A body over 3.5 MiB is
+HTTP 413, `-42`. Decision record: `docs/open-wallet-route.md`.
+
 ### 2.4 lightwalletd
 `proto/bundler_wallet.proto`: service `BundlerWallet`, `SubmitTransfer` and `GetTransferStatus`,
 forwarding to the two RPCs above with bytes in place of hex. gRPC receive limit at least 4 MiB.

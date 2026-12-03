@@ -217,3 +217,33 @@ fn transport_error_is_busy_and_checks_are_bounded() {
     // The bundle route is not served in node mode.
     assert!(fed.submit_transfer(SubmitTransfer::Bundle { transfer: Bytes(vec![0; 232]), proof_a: Bytes(vec![1]), proof_b: Bytes(vec![1]) }).is_err());
 }
+
+#[test]
+fn final_refusal_is_remembered_without_a_second_node_check() {
+    let (wallet, _, fed, node) = setup(Check::Refuse(-26, "bad-proof: bad-yugen-proof-a"));
+    let (_, raw) = leaf_tx(&wallet, 9);
+    for _ in 0..3 {
+        let r = fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw.clone()) }).unwrap();
+        assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::BadProof)));
+    }
+    assert_eq!(node.calls.lock().unwrap().len(), 1);
+    // A temporary refusal is not remembered: the node is asked again.
+    let (wallet, _, fed, node) = setup(Check::Refuse(-25, "busy"));
+    let (_, raw) = leaf_tx(&wallet, 10);
+    for _ in 0..2 {
+        assert_eq!(fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw.clone()) }).unwrap().reason, Some(TransferRefusal::Busy));
+    }
+    assert_eq!(node.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn malformed_bytes_never_reach_the_node() {
+    let (_, _, fed, node) = setup(Check::Ok);
+    for raw in [vec![0u8; 10], vec![0xff; 5000]] {
+        let r = fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw.clone()) }).unwrap();
+        assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::Malformed)));
+        let r = fed.submit_transfer(SubmitTransfer::Deposit { tx: Bytes(raw) }).unwrap();
+        assert!(!r.accepted);
+    }
+    assert!(node.calls.lock().unwrap().is_empty());
+}

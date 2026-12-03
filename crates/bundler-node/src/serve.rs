@@ -8,8 +8,11 @@ use bundler_core::{DepositCheck, ProofVerifier, Source, System, TaskKind, B32};
 use bundler_proto::{Route, TransferRefusal};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use bundler_proto::{codes, ApiError, BundleInputs, BundleNotices, BundleTemplate, BundlerApi, Bytes, CandidateBundle, Hash32, SubmitTransfer, SubmitTransferReply, SubmitWork, SubmitWorkReply, TemplateRequest, TransferStatus};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use yugen_ref::bundle::DepositInput;
 use yugen_ref::statement::Public;
 use yugen_ref::transfer::Transfer;
@@ -57,11 +60,47 @@ pub struct NodeFed<V, N> {
     pub node: N,
     pub max_checks: usize,
     checks: AtomicUsize,
+    /// Transactions the node refused for good (bad proof, malformed), by a keyed hash of their
+    /// bytes: the same bytes again are answered from here, without a node check (open wallet
+    /// route, decision record docs/open-wallet-route.md).
+    refused: Mutex<HashMap<u64, (TransferRefusal, Instant)>>,
+    hasher: RandomState,
 }
+
+/// Refusals remembered at most, and for how long.
+pub const REFUSED_MAX: usize = 4096;
+pub const REFUSED_TTL: Duration = Duration::from_secs(600);
 
 impl<V, N> NodeFed<V, N> {
     pub fn new(api: Arc<CoreApi<V>>, node: N) -> Self {
-        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0) }
+        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), refused: Mutex::default(), hasher: RandomState::new() }
+    }
+
+    fn known_refusal(&self, key: u64) -> Option<TransferRefusal> {
+        let mut r = self.refused.lock().unwrap();
+        match r.get(&key) {
+            Some((why, at)) if at.elapsed() < REFUSED_TTL => Some(*why),
+            Some(_) => {
+                r.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn remember_refusal(&self, key: u64, why: TransferRefusal) {
+        // Only refusals that the same bytes can never overcome.
+        if !matches!(why, TransferRefusal::BadProof | TransferRefusal::Malformed | TransferRefusal::WrongRoute) {
+            return;
+        }
+        let mut r = self.refused.lock().unwrap();
+        if r.len() >= REFUSED_MAX {
+            r.retain(|_, (_, at)| at.elapsed() < REFUSED_TTL);
+            if r.len() >= REFUSED_MAX {
+                r.clear();
+            }
+        }
+        r.insert(key, (why, Instant::now()));
     }
 }
 
@@ -112,6 +151,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         if self.api.with(|c, _| c.mempool.entries.contains_key(&nf1)) {
             return reply(nf1, true, Some(TransferRefusal::Duplicate));
         }
+        // The same bytes refused for good before: that answer, without asking the node again.
+        let key = self.hasher.hash_one((name, &raw));
+        if let Some(why) = self.known_refusal(key) {
+            return reply(nf1, false, Some(why));
+        }
         if self.checks.fetch_add(1, Ordering::SeqCst) >= self.max_checks {
             self.checks.fetch_sub(1, Ordering::SeqCst);
             return reply(nf1, false, Some(TransferRefusal::Busy));
@@ -121,7 +165,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         drop(slot);
         match checked {
             Ok(_) => {}
-            Err(RpcError::Node(code, m)) => return reply(nf1, false, Some(refusal_of(code, &m))),
+            Err(RpcError::Node(code, m)) => {
+                let why = refusal_of(code, &m);
+                self.remember_refusal(key, why);
+                return reply(nf1, false, Some(why));
+            }
             Err(_) => return reply(nf1, false, Some(TransferRefusal::Busy)),
         }
         let r = self.api.with(|b, now| {
