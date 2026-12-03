@@ -86,7 +86,10 @@ impl NodeRpc for FakeNode {
 }
 
 fn setup(check: Check) -> (Bundler<MockVerifier>, Arc<CoreApi<MockVerifier>>, NodeFed<MockVerifier, FakeNode>, FakeNode) {
-    let cfg = Config { max_bundle_transfers: 4, ..Config::one_shot() };
+    setup_with(check, Config { max_bundle_transfers: 4, ..Config::one_shot() })
+}
+
+fn setup_with(check: Check, cfg: Config) -> (Bundler<MockVerifier>, Arc<CoreApi<MockVerifier>>, NodeFed<MockVerifier, FakeNode>, FakeNode) {
     let node = FakeNode { check: Arc::new(Mutex::new(check)), calls: Arc::default() };
     let mut wallet = Bundler::new(cfg.clone(), MockVerifier);
     let mut core = Bundler::new(cfg, MockVerifier);
@@ -246,4 +249,29 @@ fn malformed_bytes_never_reach_the_node() {
         assert!(!r.accepted);
     }
     assert!(node.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_lone_transfer_becomes_a_bundle_of_one() {
+    // Sparse network (lead ruling 2026-12-03): one transfer and nothing else still bundles, with the
+    // daemon's default config (yugen-bundlerd: --max-bundle 8 on fastnet).
+    let (wallet, api, fed, _) = setup_with(Check::Ok, Config { max_bundle_transfers: 8, ..Config::default() });
+    let (t, raw) = leaf_tx(&wallet, 30);
+    assert!(fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw) }).unwrap().accepted);
+    let mut found = None;
+    for _ in 0..120 {
+        advance(11_000);
+        api.tick();
+        api.pump();
+        mine_tasks(&api);
+        api.pump();
+        found = api.candidates(8).into_iter().find(|c| c.transfers == 1);
+        if found.is_some() {
+            break;
+        }
+    }
+    let c = found.expect("a candidate bundle of one");
+    let bundle = yugen_ref::bundle::Bundle::decode(&bundler_core::api::candidate_to_wire(c).tx.0).unwrap();
+    assert_eq!(bundle.records.len(), 1);
+    assert_eq!(bundle.records[0].transfer, t);
 }
