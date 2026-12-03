@@ -5,7 +5,7 @@
 //!
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
-//!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016]] \
+//!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60]] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2]
 
 use bundler_core::api::CoreApi;
@@ -109,7 +109,8 @@ fn main() {
             ..w
         };
         eprintln!("wallet listener {bind}: rate {}/s burst {} submit cost {}, {} pending per client, {} in flight", flt("wallet-rate", def.per_sec), flt("wallet-burst", def.burst), flt("wallet-submit-cost", def.submit_cost), cfg.pending_per_client, cfg.max_inflight);
-        bundler_rpc::serve(bind, fed.clone(), cfg).unwrap_or_else(|e| die(&e.to_string()))
+        let wallet = bundler_node::serve::WalletFed(fed.clone(), Duration::from_secs(num("wallet-check-timeout-s", bundler_node::serve::WALLET_CHECK_TIMEOUT.as_secs())));
+        bundler_rpc::serve(bind, Arc::new(wallet), cfg).unwrap_or_else(|e| die(&e.to_string()))
     });
     let mut sc = Sidecar::new(node, api.clone(), sidecar::Config { per_block_max: num("per-block", 4) as usize, activation_height: activation, min_transfers: num("min-deliver-transfers", 1) as u32, ..Default::default() });
     if let Some(cfg) = b_root {

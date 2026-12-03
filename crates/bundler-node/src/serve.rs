@@ -143,52 +143,7 @@ impl Drop for Slot<'_> {
 
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> BundlerApi for NodeFed<V, N> {
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
-        let (raw, route, name) = match req {
-            SubmitTransfer::Leaf { tx } => (tx.0, Route::Leaf, "leaf"),
-            SubmitTransfer::Deposit { tx } => (tx.0, Route::Deposit, "deposit"),
-            SubmitTransfer::Bundle { .. } => return Err(ApiError::new(codes::INVALID_PARAMS, "this bundler takes routes leaf and deposit: its node checks the wallet proofs")),
-        };
-        let reply = |nf1: B32, accepted, reason| Ok(SubmitTransferReply { nf1: Hash32(nf1), route, accepted, reason });
-        let parsed = if route == Route::Leaf { tx::parse(&raw) } else { tx::parse_deposit(&raw) };
-        let leaf = match parsed {
-            Ok(l) => l,
-            Err(TxError::LeafDeposit) => return reply([0; 32], false, Some(TransferRefusal::WrongRoute)),
-            Err(_) => return reply([0; 32], false, Some(TransferRefusal::Malformed)),
-        };
-        let nf1 = leaf.transfer.nf[0];
-        // Already held: the earlier answer, without asking the node again.
-        if self.api.with(|c, _| c.mempool.entries.contains_key(&nf1)) {
-            return reply(nf1, true, Some(TransferRefusal::Duplicate));
-        }
-        // The same bytes refused for good before: that answer, without asking the node again.
-        let mut digest = [0u8; 32];
-        yugen_ref::hash::shake256(&[name.as_bytes(), &raw], &mut digest);
-        let key = (nf1, digest);
-        if let Some(why) = self.known_refusal(&key) {
-            return reply(nf1, false, Some(why));
-        }
-        if self.checks.fetch_add(1, Ordering::SeqCst) >= self.max_checks {
-            self.checks.fetch_sub(1, Ordering::SeqCst);
-            return reply(nf1, false, Some(TransferRefusal::Busy));
-        }
-        let slot = Slot(&self.checks);
-        let checked = self.node.check_transfer(&raw, name);
-        drop(slot);
-        match checked {
-            Ok(_) => {}
-            Err(RpcError::Node(code, m)) => {
-                let why = refusal_of(code, &m);
-                self.remember_refusal(key, why);
-                return reply(nf1, false, Some(why));
-            }
-            Err(_) => return reply(nf1, false, Some(TransferRefusal::Busy)),
-        }
-        let r = self.api.with(|b, now| {
-            let r = b.submit_transfer(now, leaf.submission, FROM_WALLET);
-            b.poll(now);
-            r
-        });
-        reply(nf1, r.accepted(), admit_reason(r.outcome))
+        self.submit_with(req, None)
     }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         self.api.transfer_status(nf1)
@@ -219,5 +174,103 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     }
     fn leave(&self, p: &Bytes) -> Result<bool, ApiError> {
         self.api.leave(p)
+    }
+}
+
+/// The open wallet listener's view of a [`NodeFed`]: the same core and check slots, the node check
+/// cut off at its own shorter deadline (default [`WALLET_CHECK_TIMEOUT`]).
+pub struct WalletFed<V, N>(pub Arc<NodeFed<V, N>>, pub Duration);
+
+/// The open wallet route's node-check deadline: a slot is never held longer than this.
+pub const WALLET_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> BundlerApi for WalletFed<V, N> {
+    fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
+        self.0.submit_with(req, Some(self.1))
+    }
+    fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
+        self.0.transfer_status(nf1)
+    }
+    fn bundle_template(&self, r: &TemplateRequest) -> Result<BundleTemplate, ApiError> {
+        self.0.bundle_template(r)
+    }
+    fn longpoll_id(&self) -> String {
+        self.0.longpoll_id()
+    }
+    fn wait_tasks(&self, id: &str, t: Duration) -> bool {
+        self.0.wait_tasks(id, t)
+    }
+    fn submit_work(&self, r: SubmitWork) -> Result<SubmitWorkReply, ApiError> {
+        self.0.submit_work(r)
+    }
+    fn bundle_inputs(&self, id: &str) -> Result<BundleInputs, ApiError> {
+        self.0.bundle_inputs(id)
+    }
+    fn candidate_bundle(&self) -> Result<Option<CandidateBundle>, ApiError> {
+        self.0.candidate_bundle()
+    }
+    fn candidate_bundles(&self, max: usize) -> Result<Vec<CandidateBundle>, ApiError> {
+        self.0.candidate_bundles(max)
+    }
+    fn notices(&self, p: &Bytes, after: u64) -> Result<BundleNotices, ApiError> {
+        self.0.notices(p, after)
+    }
+    fn leave(&self, p: &Bytes) -> Result<bool, ApiError> {
+        self.0.leave(p)
+    }
+}
+
+impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> NodeFed<V, N> {
+    /// `submittransfer`, the node check cut off at `timeout` when given.
+    pub fn submit_with(&self, req: SubmitTransfer, timeout: Option<Duration>) -> Result<SubmitTransferReply, ApiError> {
+        let (raw, route, name) = match req {
+            SubmitTransfer::Leaf { tx } => (tx.0, Route::Leaf, "leaf"),
+            SubmitTransfer::Deposit { tx } => (tx.0, Route::Deposit, "deposit"),
+            SubmitTransfer::Bundle { .. } => return Err(ApiError::new(codes::INVALID_PARAMS, "this bundler takes routes leaf and deposit: its node checks the wallet proofs")),
+        };
+        let reply = |nf1: B32, accepted, reason| Ok(SubmitTransferReply { nf1: Hash32(nf1), route, accepted, reason });
+        let parsed = if route == Route::Leaf { tx::parse(&raw) } else { tx::parse_deposit(&raw) };
+        let leaf = match parsed {
+            Ok(l) => l,
+            Err(TxError::LeafDeposit) => return reply([0; 32], false, Some(TransferRefusal::WrongRoute)),
+            Err(_) => return reply([0; 32], false, Some(TransferRefusal::Malformed)),
+        };
+        let nf1 = leaf.transfer.nf[0];
+        // Already held: the earlier answer, without asking the node again.
+        if self.api.with(|c, _| c.mempool.entries.contains_key(&nf1)) {
+            return reply(nf1, true, Some(TransferRefusal::Duplicate));
+        }
+        // The same bytes refused for good before: that answer, without asking the node again.
+        let mut digest = [0u8; 32];
+        yugen_ref::hash::shake256(&[name.as_bytes(), &raw], &mut digest);
+        let key = (nf1, digest);
+        if let Some(why) = self.known_refusal(&key) {
+            return reply(nf1, false, Some(why));
+        }
+        if self.checks.fetch_add(1, Ordering::SeqCst) >= self.max_checks {
+            self.checks.fetch_sub(1, Ordering::SeqCst);
+            return reply(nf1, false, Some(TransferRefusal::Busy));
+        }
+        let slot = Slot(&self.checks);
+        let checked = match timeout {
+            Some(t) => self.node.check_transfer_within(&raw, name, t),
+            None => self.node.check_transfer(&raw, name),
+        };
+        drop(slot);
+        match checked {
+            Ok(_) => {}
+            Err(RpcError::Node(code, m)) => {
+                let why = refusal_of(code, &m);
+                self.remember_refusal(key, why);
+                return reply(nf1, false, Some(why));
+            }
+            Err(_) => return reply(nf1, false, Some(TransferRefusal::Busy)),
+        }
+        let r = self.api.with(|b, now| {
+            let r = b.submit_transfer(now, leaf.submission, FROM_WALLET);
+            b.poll(now);
+            r
+        });
+        reply(nf1, r.accepted(), admit_reason(r.outcome))
     }
 }

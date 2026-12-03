@@ -71,6 +71,11 @@ pub struct Config {
     /// The whole request body must arrive within this (checked between reads; the proxy's own
     /// timeouts end a client that stops sending entirely).
     pub body_deadline: Option<Duration>,
+    /// A socket read and write timeout. Set, the listener is served by this crate's own minimal
+    /// HTTP/1.1 server (one request a connection, `Content-Length` bodies only), whose sockets carry
+    /// it: a client that sends its headers and then nothing is dropped and its slot freed. `None`:
+    /// `tiny_http`, which sets no socket timeouts.
+    pub read_timeout: Option<Duration>,
 }
 
 impl Config {
@@ -88,6 +93,7 @@ impl Config {
             trust_forwarded: false,
             per_client_inflight: 2,
             body_deadline: Some(Duration::from_secs(30)),
+            read_timeout: Some(Duration::from_secs(10)),
         }
     }
 }
@@ -103,8 +109,11 @@ struct Pending {
 /// requests in flight.
 #[derive(Default)]
 struct Guards {
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
-    nets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    buckets: Mutex<Lru>,
+    nets: Mutex<Lru>,
+    /// Submissions in flight per network (IPv6 /48, IPv4 /24): one, so one network never holds
+    /// more than one node-check slot.
+    net_submits: Mutex<HashMap<IpAddr, usize>>,
     pending: Mutex<HashMap<IpAddr, Pending>>,
     /// (requests, submissions) in flight per client.
     active: Mutex<HashMap<IpAddr, (usize, usize)>>,
@@ -135,19 +144,88 @@ fn net_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Refill, then take `cost` (or, with `force`, take it anyway down to minus `burst`: a penalty).
-fn bucket(b: &mut HashMap<IpAddr, (f64, Instant)>, key: IpAddr, per_sec: f64, burst: f64, cost: f64, force: bool) -> bool {
-    let now = Instant::now();
-    if !b.contains_key(&key) && b.len() >= RATE_CLIENTS_MAX {
-        b.retain(|_, (t, at)| (*t + now.duration_since(*at).as_secs_f64() * per_sec) < burst);
-        if b.len() >= RATE_CLIENTS_MAX {
-            // Still full: the least recently used bucket goes.
-            if let Some(old) = b.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) {
-                b.remove(&old);
-            }
+/// Rate buckets by key, least recently used out first when full: O(1) per request (a hash map
+/// into a doubly linked list kept in a slab).
+struct Lru {
+    map: HashMap<IpAddr, usize>,
+    slots: Vec<Slot>,
+    head: usize,
+    tail: usize,
+    cap: usize,
+}
+
+struct Slot {
+    key: IpAddr,
+    val: (f64, Instant),
+    prev: usize,
+    next: usize,
+}
+
+const NIL: usize = usize::MAX;
+
+impl Default for Lru {
+    fn default() -> Self {
+        Self::new(RATE_CLIENTS_MAX)
+    }
+}
+
+impl Lru {
+    fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), slots: Vec::new(), head: NIL, tail: NIL, cap: cap.max(1) }
+    }
+    fn unlink(&mut self, i: usize) {
+        let (p, n) = (self.slots[i].prev, self.slots[i].next);
+        if p == NIL { self.head = n } else { self.slots[p].next = n }
+        if n == NIL { self.tail = p } else { self.slots[n].prev = p }
+    }
+    fn push_front(&mut self, i: usize) {
+        self.slots[i].prev = NIL;
+        self.slots[i].next = self.head;
+        if self.head != NIL {
+            self.slots[self.head].prev = i;
+        }
+        self.head = i;
+        if self.tail == NIL {
+            self.tail = i;
         }
     }
-    let (tokens, at) = b.entry(key).or_insert((burst, now));
+    /// The key's value, made most recent; a new key starts at `init`, taking the least recently
+    /// used slot when the table is full.
+    fn entry(&mut self, key: IpAddr, init: (f64, Instant)) -> &mut (f64, Instant) {
+        let i = match self.map.get(&key) {
+            Some(&i) => {
+                self.unlink(i);
+                i
+            }
+            None if self.slots.len() < self.cap => {
+                self.slots.push(Slot { key, val: init, prev: NIL, next: NIL });
+                self.map.insert(key, self.slots.len() - 1);
+                self.slots.len() - 1
+            }
+            None => {
+                let i = self.tail;
+                self.unlink(i);
+                self.map.remove(&self.slots[i].key);
+                self.slots[i].key = key;
+                self.slots[i].val = init;
+                self.map.insert(key, i);
+                i
+            }
+        };
+        self.push_front(i);
+        &mut self.slots[i].val
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Refill the key's bucket; then, when it holds `cost`, take it (or, with `force`, take it anyway,
+/// down to minus `burst`: a penalty). Returns whether it held `cost`.
+fn bucket(b: &mut Lru, key: IpAddr, per_sec: f64, burst: f64, cost: f64, take: bool, force: bool) -> bool {
+    let now = Instant::now();
+    let (tokens, at) = b.entry(key, (burst, now));
     *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * per_sec).min(burst);
     *at = now;
     if force {
@@ -157,9 +235,12 @@ fn bucket(b: &mut HashMap<IpAddr, (f64, Instant)>, key: IpAddr, per_sec: f64, bu
     if *tokens < cost {
         return false;
     }
-    *tokens -= cost;
+    if take {
+        *tokens -= cost;
+    }
     true
 }
+
 
 /// Releases a client's in-flight count on drop.
 struct Active<'a> {
@@ -169,6 +250,15 @@ struct Active<'a> {
 }
 impl Drop for Active<'_> {
     fn drop(&mut self) {
+        if self.submit {
+            let mut ns = self.g.net_submits.lock().unwrap();
+            if let Some(c) = ns.get_mut(&net_key(self.ip)) {
+                *c -= 1;
+                if *c == 0 {
+                    ns.remove(&net_key(self.ip));
+                }
+            }
+        }
         let mut a = self.g.active.lock().unwrap();
         if let Some(e) = a.get_mut(&self.ip) {
             e.0 -= 1;
@@ -210,33 +300,51 @@ impl Drop for Reserved<'_> {
 }
 
 impl Guards {
-    /// Take `cost` tokens from the client's bucket and its network's; false when either has too few.
+    /// Take `cost` tokens from the client's bucket and its network's; false when either has too few
+    /// (then neither is charged).
     fn take(&self, ip: IpAddr, r: &RateLimit, cost: f64) -> bool {
-        // Peek the network first so a refused request does not drain the client's own bucket.
-        let mut n = self.nets.lock().unwrap();
         let (ps, bs) = (r.per_sec * AGGREGATE_FACTOR, r.burst * AGGREGATE_FACTOR);
-        if !bucket(&mut n, net_key(ip), ps, bs, 0.0, false) || n[&net_key(ip)].0 < cost {
+        let (mut n, mut b) = (self.nets.lock().unwrap(), self.buckets.lock().unwrap());
+        if !bucket(&mut n, net_key(ip), ps, bs, cost, false, false) || !bucket(&mut b, ip, r.per_sec, r.burst, cost, false, false) {
             return false;
         }
-        if !bucket(&mut self.buckets.lock().unwrap(), ip, r.per_sec, r.burst, cost, false) {
-            return false;
-        }
-        bucket(&mut n, net_key(ip), ps, bs, cost, false)
+        bucket(&mut n, net_key(ip), ps, bs, cost, true, false) && bucket(&mut b, ip, r.per_sec, r.burst, cost, true, false)
     }
 
     /// A penalty: `cost` tokens taken whatever the balance (a refused submission).
     fn charge(&self, ip: IpAddr, r: &RateLimit, cost: f64) {
-        bucket(&mut self.buckets.lock().unwrap(), ip, r.per_sec, r.burst, cost, true);
+        bucket(&mut self.buckets.lock().unwrap(), ip, r.per_sec, r.burst, cost, true, true);
     }
 
     /// One more request in flight for the client (and, for a submission, one more submission); None
     /// over the cap: `max` requests, one submission.
     fn enter(&self, ip: IpAddr, max: usize, submit: bool) -> Option<Active<'_>> {
+        if submit {
+            let mut ns = self.net_submits.lock().unwrap();
+            let c = ns.entry(net_key(ip)).or_insert(0);
+            if *c >= 1 {
+                return None;
+            }
+            *c += 1;
+        }
+        let release_net = |g: &Guards| {
+            let mut ns = g.net_submits.lock().unwrap();
+            if let Some(c) = ns.get_mut(&net_key(ip)) {
+                *c -= 1;
+                if *c == 0 {
+                    ns.remove(&net_key(ip));
+                }
+            }
+        };
         let mut a = self.active.lock().unwrap();
         let e = a.entry(ip).or_insert((0, 0));
         if (max > 0 && e.0 >= max) || (submit && e.1 >= 1) {
             if e.0 == 0 {
                 a.remove(&ip);
+            }
+            drop(a);
+            if submit {
+                release_net(self);
             }
             return None;
         }
@@ -286,12 +394,13 @@ impl Default for Config {
             trust_forwarded: false,
             per_client_inflight: 0,
             body_deadline: None,
+            read_timeout: None,
         }
     }
 }
 
 pub struct Handle {
-    server: Arc<tiny_http::Server>,
+    stop: Arc<dyn Fn() + Send + Sync>,
     addr: SocketAddr,
     thread: Option<JoinHandle<()>>,
 }
@@ -302,7 +411,7 @@ impl Handle {
     }
     /// Stop accepting; requests in flight finish on their own threads.
     pub fn shutdown(mut self) {
-        self.server.unblock();
+        (self.stop)();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -311,11 +420,46 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.server.unblock();
+        (self.stop)();
+    }
+}
+
+/// One HTTP request, from `tiny_http` or from this crate's own server.
+trait HttpReq {
+    fn is_post(&self) -> bool;
+    fn header(&self, name: &str) -> Option<String>;
+    fn remote(&self) -> Option<IpAddr>;
+    fn body_len(&self) -> Option<usize>;
+    fn reader(&mut self) -> &mut dyn Read;
+    fn respond(self, status: u16, body: Value);
+}
+
+impl HttpReq for tiny_http::Request {
+    fn is_post(&self) -> bool {
+        *self.method() == tiny_http::Method::Post
+    }
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().to_string())
+    }
+    fn remote(&self) -> Option<IpAddr> {
+        self.remote_addr().map(|a| a.ip())
+    }
+    fn body_len(&self) -> Option<usize> {
+        self.body_length()
+    }
+    fn reader(&mut self) -> &mut dyn Read {
+        self.as_reader()
+    }
+    fn respond(self, status: u16, body: Value) {
+        let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+        let _ = tiny_http::Request::respond(self, tiny_http::Response::from_string(body.to_string()).with_status_code(status).with_header(header));
     }
 }
 
 pub fn serve(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Result<Handle> {
+    if cfg.read_timeout.is_some() {
+        return serve_own(bind, api, cfg);
+    }
     let server = Arc::new(tiny_http::Server::http(bind).map_err(|e| std::io::Error::other(e.to_string()))?);
     let addr = server.server_addr().to_ip().ok_or_else(|| std::io::Error::other("not an IP socket"))?;
     let inflight = Arc::new(AtomicUsize::new(0));
@@ -336,12 +480,139 @@ pub fn serve(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Resu
             });
         }
     });
-    Ok(Handle { server, addr, thread: Some(thread) })
+    let srv = server.clone();
+    Ok(Handle { stop: Arc::new(move || srv.unblock()), addr, thread: Some(thread) })
 }
 
-fn respond(req: tiny_http::Request, status: u16, body: Value) {
-    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-    let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(status).with_header(header));
+/// A request on this crate's own server: headers parsed, the body behind `Content-Length`.
+struct OwnReq {
+    post: bool,
+    headers: Vec<(String, String)>,
+    peer: Option<IpAddr>,
+    len: Option<usize>,
+    body: std::io::Take<std::io::BufReader<std::net::TcpStream>>,
+    out: std::net::TcpStream,
+}
+
+impl HttpReq for OwnReq {
+    fn is_post(&self) -> bool {
+        self.post
+    }
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    }
+    fn remote(&self) -> Option<IpAddr> {
+        self.peer
+    }
+    fn body_len(&self) -> Option<usize> {
+        self.len
+    }
+    fn reader(&mut self) -> &mut dyn Read {
+        &mut self.body
+    }
+    fn respond(mut self, status: u16, body: Value) {
+        write_reply(&mut self.out, status, &body.to_string());
+    }
+}
+
+fn write_reply(out: &mut std::net::TcpStream, status: u16, body: &str) {
+    use std::io::Write;
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let _ = out.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+    let _ = out.flush();
+}
+
+/// The longest request head (request line and headers) read.
+const HEAD_MAX: u64 = 16 * 1024;
+
+/// Reads the request head off `stream`; None on a timeout, a closed or malformed head.
+/// A parsed request head: POST or not, the headers, the reader positioned at the body.
+type Head = (bool, Vec<(String, String)>, std::io::BufReader<std::net::TcpStream>);
+
+fn read_head(stream: &std::net::TcpStream) -> Option<Head> {
+    use std::io::BufRead;
+    let mut r = std::io::BufReader::new(stream.try_clone().ok()?);
+    let mut head = (&mut r).take(HEAD_MAX);
+    let mut line = String::new();
+    head.read_line(&mut line).ok()?;
+    let post = line.starts_with("POST ");
+    if !line.ends_with('\n') {
+        return None;
+    }
+    let mut headers = Vec::new();
+    loop {
+        line.clear();
+        if head.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+            return None;
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        let (k, v) = l.split_once(':')?;
+        headers.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    Some((post, headers, r))
+}
+
+/// This crate's own server: socket read and write timeouts, one request a connection.
+fn serve_own(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Result<Handle> {
+    let listener = std::net::TcpListener::bind(bind)?;
+    let addr = listener.local_addr()?;
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let guards = Arc::new(Guards::default());
+    let cfg = Arc::new(cfg);
+    let st = stopped.clone();
+    let thread = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if st.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = conn else { continue };
+            let _ = stream.set_read_timeout(cfg.read_timeout);
+            let _ = stream.set_write_timeout(cfg.read_timeout);
+            if inflight.fetch_add(1, Ordering::SeqCst) >= cfg.max_inflight {
+                inflight.fetch_sub(1, Ordering::SeqCst);
+                write_reply(&mut stream, 503, "\"busy\"");
+                continue;
+            }
+            let (api, cfg, inflight, guards) = (api.clone(), cfg.clone(), inflight.clone(), guards.clone());
+            std::thread::spawn(move || {
+                if let Some((post, headers, r)) = read_head(&stream) {
+                    let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Length")).and_then(|(_, v)| v.parse::<usize>().ok());
+                    let peer = stream.peer_addr().ok().map(|a| a.ip());
+                    match (len, stream.try_clone()) {
+                        (None, Ok(mut out)) if post => write_reply(&mut out, 411, "\"Content-Length required\""),
+                        (_, Ok(out)) => {
+                            let body = r.take(len.unwrap_or(0) as u64);
+                            handle(OwnReq { post, headers, peer, len, body, out }, &*api, &cfg, &guards);
+                        }
+                        _ => {}
+                    }
+                }
+                inflight.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let stop = Arc::new(move || {
+        if !stopped.swap(true, Ordering::SeqCst) {
+            let _ = std::net::TcpStream::connect(addr);
+        }
+    });
+    Ok(Handle { stop, addr, thread: Some(thread) })
 }
 
 fn envelope(v2: bool, id: Value, r: Result<Value, ApiError>) -> Value {
@@ -354,23 +625,23 @@ fn envelope(v2: bool, id: Value, r: Result<Value, ApiError>) -> Value {
 }
 
 /// The client's address: the socket peer, or the proxy's last `X-Forwarded-For` entry.
-fn client_of(req: &tiny_http::Request, cfg: &Config) -> Option<IpAddr> {
+fn client_of<R: HttpReq>(req: &R, cfg: &Config) -> Option<IpAddr> {
     if cfg.trust_forwarded {
-        let xff = req.headers().iter().find(|h| h.field.equiv("X-Forwarded-For"))?;
-        return xff.value.as_str().rsplit(',').next()?.trim().parse().ok().map(client_key);
+        let xff = req.header("X-Forwarded-For")?;
+        return xff.rsplit(',').next()?.trim().parse().ok().map(client_key);
     }
-    req.remote_addr().map(|a| client_key(a.ip()))
+    req.remote().map(client_key)
 }
 
-fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config, guards: &Guards) {
-    if *req.method() != tiny_http::Method::Post {
-        return respond(req, 405, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "POST only"))));
+fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &Guards) {
+    if !req.is_post() {
+        return req.respond(405, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "POST only"))));
     }
     let client = client_of(&req, cfg);
     if let Some(r) = &cfg.rate {
         // One token before the body is read; a client the proxy did not name is refused.
         if !client.is_some_and(|ip| guards.take(ip, r, 1.0)) {
-            return respond(req, 429, envelope(true, Value::Null, Err(limited("rate-limited"))));
+            return req.respond(429, envelope(true, Value::Null, Err(limited("rate-limited"))));
         }
     }
     // At most `per_client_inflight` requests of one client at once: one client cannot hold every
@@ -378,44 +649,44 @@ fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config, guard
     let _active = match client {
         Some(ip) if cfg.per_client_inflight > 0 => match guards.enter(ip, cfg.per_client_inflight, false) {
             Some(a) => Some(a),
-            None => return respond(req, 429, envelope(true, Value::Null, Err(limited("too many requests in flight")))),
+            None => return req.respond(429, envelope(true, Value::Null, Err(limited("too many requests in flight")))),
         },
         _ => None,
     };
     if let Some(auth) = &cfg.auth {
         let want = format!("Basic {}", base64(auth.as_bytes()));
-        let ok = req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == want);
+        let ok = req.header("Authorization").is_some_and(|v| v == want);
         if !ok {
-            return respond(req, 401, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "unauthorized"))));
+            return req.respond(401, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "unauthorized"))));
         }
     }
-    if req.body_length().is_some_and(|n| n > cfg.body_max) {
-        return respond(req, 413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
+    if req.body_len().is_some_and(|n| n > cfg.body_max) {
+        return req.respond(413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
     }
     let mut body = Vec::new();
     let started = Instant::now();
-    let mut reader = req.as_reader().take(cfg.body_max as u64 + 1);
+    let mut reader = req.reader().take(cfg.body_max as u64 + 1);
     let mut chunk = [0u8; 16 * 1024];
     loop {
         if cfg.body_deadline.is_some_and(|d| started.elapsed() > d) {
-            return respond(req, 408, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, "body too slow"))));
+            return req.respond(408, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, "body too slow"))));
         }
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return respond(req, 400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, "read error")))),
+            Err(_) => return req.respond(400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, "read error")))),
         }
     }
     if body.len() > cfg.body_max {
-        return respond(req, 413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
+        return req.respond(413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
     }
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(e) => return respond(req, 400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, e.to_string())))),
+        Err(e) => return req.respond(400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, e.to_string())))),
     };
     let Value::Object(obj) = &msg else {
-        return respond(req, 400, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "one request object per call; no batches"))));
+        return req.respond(400, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "one request object per call; no batches"))));
     };
     let v2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
@@ -423,27 +694,27 @@ fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config, guard
     let params = obj.get("params").cloned().unwrap_or(Value::Array(vec![]));
     if cfg.methods.as_ref().is_some_and(|m| !m.iter().any(|x| x == method)) {
         let e = ApiError::new(codes::METHOD_NOT_FOUND, format!("unknown method {method}"));
-        return respond(req, if v2 { 200 } else { 404 }, envelope(v2, id, Err(e)));
+        return req.respond(if v2 { 200 } else { 404 }, envelope(v2, id, Err(e)));
     }
     let mut submit_slot = None;
     let mut reserved = None;
     if method == "submittransfer" {
         if let (Some(r), Some(ip)) = (&cfg.rate, client) {
             if !guards.take(ip, r, (r.submit_cost - 1.0).max(0.0)) {
-                return respond(req, 429, envelope(v2, id, Err(limited("rate-limited"))));
+                return req.respond(429, envelope(v2, id, Err(limited("rate-limited"))));
             }
         }
         if let (true, Some(ip)) = (cfg.per_client_inflight > 0, client) {
             // One submission of a client at a time: it holds at most one node-check slot.
             match guards.enter(ip, 0, true) {
                 Some(a) => submit_slot = Some(a),
-                None => return respond(req, 429, envelope(v2, id, Err(limited("a submission is already in flight")))),
+                None => return req.respond(429, envelope(v2, id, Err(limited("a submission is already in flight")))),
             }
         }
         if let (n @ 1.., Some(ip)) = (cfg.pending_per_client, client) {
             match guards.reserve(ip, api, n) {
                 Some(slot) => reserved = Some(slot),
-                None => return respond(req, 429, envelope(v2, id, Err(limited("too many pending transfers")))),
+                None => return req.respond(429, envelope(v2, id, Err(limited("too many pending transfers")))),
             }
         }
     }
@@ -470,7 +741,7 @@ fn handle(mut req: tiny_http::Request, api: &dyn BundlerApi, cfg: &Config, guard
         Err(_) if !v2 => 500,
         _ => 200,
     };
-    respond(req, status, envelope(v2, id, result));
+    req.respond(status, envelope(v2, id, result));
 }
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -634,4 +905,43 @@ pub fn base64(b: &[u8]) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::*;
+    #[test]
+    fn full_table_drops_the_least_recent() {
+        let mut l = Lru::new(3);
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let t = Instant::now();
+        for n in 1..=3 {
+            l.entry(ip(n), (n as f64, t));
+        }
+        l.entry(ip(1), (0.0, t)); // 1 is now the most recent; 2 the least
+        l.entry(ip(4), (4.0, t));
+        assert_eq!(l.len(), 3);
+        assert!(!l.map.contains_key(&ip(2)));
+        assert_eq!(l.entry(ip(1), (9.0, t)).0, 1.0, "kept its value");
+        assert_eq!(l.entry(ip(3), (9.0, t)).0, 3.0);
+    }
+
+    #[test]
+    fn one_submission_per_network() {
+        let g = Guards::default();
+        let (a, b, c) = (IpAddr::from([198, 51, 100, 1]), IpAddr::from([198, 51, 100, 2]), IpAddr::from([203, 0, 113, 1]));
+        let first = g.enter(a, 0, true).expect("first submission");
+        // Another client of the same /24 cannot take a second node-check slot meanwhile.
+        assert!(g.enter(b, 0, true).is_none());
+        // Its plain requests are not limited by this, nor is another network.
+        assert!(g.enter(b, 2, false).is_some());
+        assert!(g.enter(c, 0, true).is_some());
+        drop(first);
+        assert!(g.enter(b, 0, true).is_some(), "freed when the first ends");
+        // IPv6: one /48.
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+        let x = g.enter(client_key(v6("2001:db8:1:1::1")), 0, true).unwrap();
+        assert!(g.enter(client_key(v6("2001:db8:1:2::1")), 0, true).is_none());
+        drop(x);
+    }
 }

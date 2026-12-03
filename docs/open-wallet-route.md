@@ -38,13 +38,20 @@ port by JSON method.
 | B5 pending race | a pending slot is reserved atomically (statuses read with no lock held, then check-and-reserve under one lock) and filled or released after the call | `pending_cap_per_client`, `refusal_costs_and_releases_the_pending_slot` |
 | B6 spent deposit input | the sidecar checks held deposits' input coins (`gettxout … true`) on every block and every 15 steps; a spent one is dropped and every node holding it (and above it) dies (`DeadReason::Invalid`), the other transfers are bundled again | `deposit_with_a_spent_input_leaves_the_candidate` |
 
-**Deployment requirement: the proxy's body timeout.** `tiny_http` cannot set a read timeout on
-its sockets, so a client that sends its headers and then goes silent holds a request thread until
-the connection closes; the 30 s deadline is checked only between reads. The wallet listener must
-therefore be reachable only through a proxy that ends such a request: Caddy's `read_header` (10 s)
-and `read_body` (ycash-infra sets 300 s on the bundler's proxy) close the client's connection and
-with it the upstream request, which frees the thread. The per-client cap (2) and the in-flight cap
-(16) bound what is held meanwhile.
+**Socket timeouts (review B, 2026-12-03).** `tiny_http` sets no socket timeouts, so the wallet
+listener (`Config::read_timeout`, 10 s) is served by this crate's own minimal HTTP/1.1 server: one
+request a connection, `Content-Length` bodies only, every socket with a 10 s read and write
+timeout. A client that sends its headers (or half of them) and then nothing is dropped and its
+slot freed (`silent_after_headers_frees_the_slot`); the 30 s body deadline bounds a slow drip. The
+proxy's `read_body` (ycash-infra #87, 300 s) is a second bound, no longer the only one.
+
+**Node-check slots per network.** Besides one submission per client, a network (IPv6 /48, IPv4 /24)
+has one submission in flight at a time, so two clients of one network never hold both slots
+(`one_submission_per_network`). On the wallet listener the node check is cut off at 60 s
+(`--wallet-check-timeout-s`, `WalletFed`) instead of the credentialed path's 300 s.
+
+**Rate table.** An O(1) LRU (hash map into a slab-backed list): a full table replaces its least
+recently used bucket, with no scan (`full_table_drops_the_least_recent`).
 
 A node check still runs to its end when its client disconnects (the node call is blocking); the
 one-submission-per-client rule bounds what that costs.

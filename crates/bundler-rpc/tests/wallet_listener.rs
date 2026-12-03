@@ -212,3 +212,31 @@ fn refusal_costs_and_releases_the_pending_slot() {
     assert_eq!(call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), "").0, 429);
     hd.shutdown();
 }
+
+#[test]
+fn silent_after_headers_frees_the_slot() {
+    // A socket read timeout: a client that sends its headers and then nothing is dropped, and the
+    // only request slot is free again.
+    let (_, hd) = start(Config { max_inflight: 1, read_timeout: Some(Duration::from_millis(400)), body_deadline: None, ..wallet() });
+    let a = hd.addr().to_string();
+    let mut silent = TcpStream::connect(&a).unwrap();
+    silent.write_all(format!("POST / HTTP/1.1\r\nHost: {a}\r\nContent-Length: 1000\r\n\r\n").as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // Held: the next request is turned away.
+    let mut s = TcpStream::connect(&a).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 503"), "{}", String::from_utf8_lossy(&buf));
+    // After the read timeout the slot is free, though the silent client never closed.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), "").0, 200);
+    drop(silent);
+    // A silent head (no blank line) is dropped the same way.
+    let mut half = TcpStream::connect(&a).unwrap();
+    half.write_all(b"POST / HTTP/1.1\r\nHost: x\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(call(&a, "gettransferstatus", json!([Hash32([1; 32]).to_string()]), "").0, 200);
+    drop(half);
+    hd.shutdown();
+}

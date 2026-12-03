@@ -54,6 +54,10 @@ pub trait NodeRpc {
     fn check_transfer(&self, _tx: &[u8], _route: &str) -> Result<B32, RpcError> {
         Err(RpcError::Io("yugen_checktransfer not available".into()))
     }
+    /// [`NodeRpc::check_transfer`] with its own deadline (the open wallet route's shorter one).
+    fn check_transfer_within(&self, tx: &[u8], route: &str, _timeout: std::time::Duration) -> Result<B32, RpcError> {
+        self.check_transfer(tx, route)
+    }
     /// `gettxout <txid> <n> true`: whether a deposit's input coin is still unspent, its spends in
     /// the mempool counted. `txid` in transaction (internal) byte order. The default: unspent.
     fn coin_unspent(&self, _txid: &[u8; 32], _index: u32) -> Result<bool, RpcError> {
@@ -117,6 +121,15 @@ impl NodeRpc for Ycashd {
     fn check_transfer(&self, tx: &[u8], route: &str) -> Result<B32, RpcError> {
         // The node verifies both wallet proofs (and a deposit's scripts) before it answers.
         let c = Client { timeout: self.0.timeout.max(CHECK_TRANSFER_TIMEOUT), ..self.0.clone() };
+        let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route}]))?;
+        if v["ok"].as_bool() != Some(true) {
+            return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
+        }
+        hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))
+    }
+
+    fn check_transfer_within(&self, tx: &[u8], route: &str, timeout: std::time::Duration) -> Result<B32, RpcError> {
+        let c = Client { timeout, ..self.0.clone() };
         let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route}]))?;
         if v["ok"].as_bool() != Some(true) {
             return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
