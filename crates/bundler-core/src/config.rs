@@ -107,6 +107,9 @@ pub struct Config {
     /// Decision C-28: at most this many copies leased to a miner beyond its free slots (announced,
     /// not yet startable). `pull` announces up to this many ahead; push placement never exceeds it.
     pub prepared_max: u8,
+    /// A root the node accepted keeps its records reserved this many blocks after it was last seen
+    /// in the node's mempool ([`crate::Bundler::bundle_delivered`]); then they are free again.
+    pub delivered_hold_blocks: u32,
 }
 
 impl Config {
@@ -160,6 +163,7 @@ impl Default for Config {
             pair_lease_both: true,
             lease_kind_floor: true,
             prepared_max: 2,
+            delivered_hold_blocks: 3,
         }
     }
 }
