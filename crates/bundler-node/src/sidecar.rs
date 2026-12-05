@@ -60,6 +60,9 @@ pub struct Sidecar<N, V> {
     seen: BTreeSet<String>,
     /// Roots handed to the node, with the tip they were handed at.
     delivered: BTreeMap<B32, u32>,
+    /// Roots refused for a nullifier already in the node's mempool: offered again after a new block
+    /// (the conflicting transaction is mined or gone by then), not before.
+    refused_tmp: BTreeSet<B32>,
     steps: u64,
 }
 
@@ -89,7 +92,7 @@ pub fn info_of(b: &NodeBlock) -> BlockInfo {
 
 impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V> {
     pub fn new(node: N, api: Arc<CoreApi<V>>, cfg: Config) -> Self {
-        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), steps: 0 }
+        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), refused_tmp: BTreeSet::new(), steps: 0 }
     }
 
     pub fn tip(&self) -> Option<u32> {
@@ -192,6 +195,11 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         let tip = self.tip().unwrap_or(0);
         let this_block = self.delivered.values().filter(|&&h| h == tip).count();
         let room = self.cfg.per_block_max.saturating_sub(this_block);
+        if !st.connected.is_empty() {
+            for r in std::mem::take(&mut self.refused_tmp) {
+                self.delivered.remove(&r);
+            }
+        }
         let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers).take(room).collect();
         for c in fresh {
             if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
@@ -203,8 +211,16 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
             let root = c.root;
             let r = self.node.submit_bundle(&candidate_to_wire(c));
             // Any answer settles it (a refused root is not offered again); a transport error retries.
-            if r.is_ok() {
+            if let Ok(reply) = &r {
                 self.delivered.insert(root, tip);
+                if reply.accepted {
+                    // Its records are reserved until it is mined: no other tree takes them meanwhile.
+                    self.api.with(|core, now| core.bundle_delivered(now, &root));
+                } else if reply.reason.as_deref().is_some_and(|m| m.contains("nullifier-in-mempool")) {
+                    // The tree dies; its records not in conflict are bundled again at once.
+                    self.api.with(|core, now| core.bundle_refused(now, &root));
+                    self.refused_tmp.insert(root);
+                }
             }
             st.delivered.push((root, r.map_err(|e| format!("{e:?}"))));
         }

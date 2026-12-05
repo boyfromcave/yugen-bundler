@@ -213,6 +213,11 @@ pub struct Bundler<V> {
     cap_memo: BTreeMap<Vec<NodeId>, NodeId>,
     candidate: Option<NodeId>,
     candidate_leaves: BTreeSet<Nf>,
+    /// Roots the node accepted into its mempool and has not mined yet ([`Bundler::bundle_delivered`]).
+    delivered: BTreeSet<NodeId>,
+    /// The records of those roots (`nf_1` to root): no other tree may hold them until the root is
+    /// mined or dies (its anchor leaves the window), or the node refuses the other tree.
+    reserved: BTreeMap<Nf, NodeId>,
     last_cap_ms: Ms,
     last_cap_try_ms: Ms,
     relayed: Option<(B32, u64, Ms)>,
@@ -262,6 +267,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             cap_memo: BTreeMap::new(),
             candidate: None,
             candidate_leaves: BTreeSet::new(),
+            delivered: BTreeSet::new(),
+            reserved: BTreeMap::new(),
             last_cap_ms: 0,
             last_cap_try_ms: 0,
             relayed: None,
@@ -499,6 +506,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             }
         }
         n.state = NodeState::Dead(why);
+        if self.delivered.remove(&id) {
+            self.reserved.retain(|_, r| *r != id);
+        }
         for m in held.into_iter().filter(|_| self.cfg.early_a_hold) {
             if let Some(m) = self.miners.get_mut(&m) {
                 m.reserved = m.reserved.saturating_sub(1);
@@ -601,6 +611,72 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         }
         self.ready.remove(&id);
         self.leased.remove(&id);
+    }
+
+    /// Whether a node is, or overlaps, a root the node holds unmined: it is neither merged nor
+    /// offered again (the node would refuse it: `bad-yugen-nullifier-in-mempool`).
+    fn holds_reserved(&self, n: &BNode) -> bool {
+        self.delivered.contains(&n.id) || (!self.reserved.is_empty() && n.leaves.iter().any(|l| self.reserved.contains_key(&l.nf1)))
+    }
+
+    fn root_node(&self, root: &B32) -> Option<NodeId> {
+        self.nodes.values().find(|n| !matches!(n.state, NodeState::Dead(_)) && n.bound.as_ref().is_some_and(|b| &b.digest == root)).map(|n| n.id)
+    }
+
+    /// The node accepted `root` into its mempool: its records are reserved until it is mined (or
+    /// dies). Every other live tree holding one of them (a cap planned over it while `submitbundle`
+    /// ran, a superseded cap) would be refused, so it dies and its other records are bundled again.
+    pub fn bundle_delivered(&mut self, now: Ms, root: &B32) -> bool {
+        let Some(id) = self.root_node(root) else { return false };
+        let mut sub = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(x) = stack.pop() {
+            if sub.insert(x) {
+                stack.extend(self.nodes.get(&x).map(|n| n.kids.clone()).unwrap_or_default());
+            }
+        }
+        let nfs: Vec<Nf> = self.nodes[&id].leaves.iter().map(|l| l.nf1).collect();
+        self.delivered.insert(id);
+        for nf1 in &nfs {
+            self.reserved.insert(*nf1, id);
+        }
+        let overlap: Vec<NodeId> = self.nodes.values().filter(|n| !sub.contains(&n.id) && !matches!(n.state, NodeState::Dead(_)) && n.leaves.iter().any(|l| self.reserved.get(&l.nf1) == Some(&id))).map(|n| n.id).collect();
+        // Parents first (higher depth), so no ancestor inherits a reserved record from a dying child.
+        let mut overlap: Vec<(u8, NodeId)> = overlap.into_iter().map(|x| (self.nodes[&x].depth, x)).collect();
+        overlap.sort_by_key(|x| Reverse(x.0));
+        for (_, x) in overlap {
+            self.kill(x, DeadReason::Invalid);
+        }
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.parent = None;
+        }
+        for nf1 in &nfs {
+            if let Some(e) = self.mempool.entries.get_mut(nf1) {
+                if e.state == EntryState::Pending {
+                    e.state = EntryState::Covered(id);
+                }
+            }
+            self.uncovered.remove(nf1);
+        }
+        self.recompute_candidate(now);
+        true
+    }
+
+    /// The node refused `root` because a nullifier of it is already in its mempool: the tree dies;
+    /// its subtrees go back to be merged again, except those holding a reserved record (they wait
+    /// for the root that reserved it), and its own records return to be bundled again.
+    pub fn bundle_refused(&mut self, now: Ms, root: &B32) -> bool {
+        let Some(id) = self.root_node(root) else { return false };
+        let mut chain = vec![id];
+        while let Some(p) = chain.last().and_then(|x| self.nodes.get(x)).and_then(|n| n.parent) {
+            chain.push(p);
+        }
+        for x in chain.into_iter().rev() {
+            self.kill(x, DeadReason::Invalid);
+        }
+        self.refresh_liveness();
+        self.recompute_candidate(now);
+        true
     }
 
     // ---------------------------------------------------------------- mempool
@@ -893,7 +969,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
 
     /// Whether a transfer may enter a new sub-bundle now.
     fn candidate_ok(&self, nf1: &Nf) -> bool {
-        self.mempool.entries.get(nf1).is_some_and(|e| {
+        !self.reserved.contains_key(nf1) && self.mempool.entries.get(nf1).is_some_and(|e| {
             e.state == EntryState::Pending && e.proofs.is_some() && (e.route == Route::Bundle || self.cfg.absorb_leaf) && self.chain.blocks_left(e.anchor.height) >= self.cfg.anchor_margin
         })
     }
@@ -967,7 +1043,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     }
 
     fn live_tops(&mut self) -> Vec<NodeId> {
-        let stale: Vec<NodeId> = self.tops.iter().filter(|id| !self.nodes.get(*id).is_some_and(|n| n.state == NodeState::Proven && n.parent.is_none() && !n.superseded)).copied().collect();
+        let stale: Vec<NodeId> = self.tops.iter().filter(|id| !self.nodes.get(*id).is_some_and(|n| n.state == NodeState::Proven && n.parent.is_none() && !n.superseded && !self.holds_reserved(n))).copied().collect();
         for id in stale {
             self.tops.remove(&id);
         }
@@ -2408,7 +2484,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         let mut ids: Vec<(bool, std::cmp::Reverse<u64>, NodeId)> = self
             .nodes
             .values()
-            .filter(|n| n.state == NodeState::Proven && n.parent.is_none() && n.bound.is_some() && n.live * 2 >= n.leaves.len() as u32 && n.live > 0)
+            .filter(|n| n.state == NodeState::Proven && n.parent.is_none() && n.bound.is_some() && n.live * 2 >= n.leaves.len() as u32 && n.live > 0 && !self.holds_reserved(n))
             .map(|n| (Some(n.id) != self.candidate, std::cmp::Reverse(n.live_fees), n.id))
             .collect();
         ids.sort();
