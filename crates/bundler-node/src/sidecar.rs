@@ -60,6 +60,14 @@ pub struct Sidecar<N, V> {
     seen: BTreeSet<String>,
     /// Roots handed to the node, with the tip they were handed at.
     delivered: BTreeMap<B32, u32>,
+    /// Roots refused for a nullifier already in the node's mempool: offered again after a new block
+    /// (the conflicting transaction is mined or gone by then), not before.
+    refused_tmp: BTreeSet<B32>,
+    /// Accepted roots by the txid the node gave, and whether the last mempool read missed it: two
+    /// misses in a row and the node has lost it (its records are freed).
+    pooled: BTreeMap<B32, (String, bool)>,
+    /// The node's mempool as the last step read it.
+    pool_txids: BTreeSet<String>,
     steps: u64,
 }
 
@@ -89,7 +97,7 @@ pub fn info_of(b: &NodeBlock) -> BlockInfo {
 
 impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V> {
     pub fn new(node: N, api: Arc<CoreApi<V>>, cfg: Config) -> Self {
-        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), steps: 0 }
+        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), refused_tmp: BTreeSet::new(), pooled: BTreeMap::new(), pool_txids: BTreeSet::new(), steps: 0 }
     }
 
     pub fn tip(&self) -> Option<u32> {
@@ -147,6 +155,7 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
     fn absorb(&mut self, st: &mut Step) -> Result<(), RpcError> {
         let pool: BTreeSet<String> = self.node.mempool()?.into_iter().collect();
         self.seen.retain(|t| pool.contains(t));
+        self.pool_txids = pool.clone();
         for txid in pool {
             if self.seen.contains(&txid) {
                 continue;
@@ -192,6 +201,29 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         let tip = self.tip().unwrap_or(0);
         let this_block = self.delivered.values().filter(|&&h| h == tip).count();
         let room = self.cfg.per_block_max.saturating_sub(this_block);
+        if !st.connected.is_empty() {
+            for r in std::mem::take(&mut self.refused_tmp) {
+                self.delivered.remove(&r);
+            }
+        }
+        // Accepted roots: still in the node's mempool keeps their records reserved; gone twice in a
+        // row (and not mined, which the core already knows) frees them.
+        for (root, (txid, missed)) in std::mem::take(&mut self.pooled) {
+            let keep = if self.pool_txids.contains(&txid) {
+                self.api.with(|core, now| core.bundle_delivered(now, &root)).then_some(false)
+            } else if missed {
+                // The node may take the same root again.
+                if self.api.with(|core, now| core.bundle_lost(now, &root)) {
+                    self.delivered.remove(&root);
+                }
+                None
+            } else {
+                Some(true)
+            };
+            if let Some(m) = keep {
+                self.pooled.insert(root, (txid, m));
+            }
+        }
         let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers).take(room).collect();
         for c in fresh {
             if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
@@ -203,8 +235,20 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
             let root = c.root;
             let r = self.node.submit_bundle(&candidate_to_wire(c));
             // Any answer settles it (a refused root is not offered again); a transport error retries.
-            if r.is_ok() {
+            if let Ok(reply) = &r {
                 self.delivered.insert(root, tip);
+                if reply.accepted {
+                    // Its records are reserved until it is mined: no other tree takes them meanwhile.
+                    if self.api.with(|core, now| core.bundle_delivered(now, &root)) {
+                        if let Some(t) = &reply.txid {
+                            self.pooled.insert(root, (t.clone(), false));
+                        }
+                    }
+                } else if reply.reason.as_deref().is_some_and(|m| m.contains("nullifier-in-mempool")) {
+                    // The tree dies; its records not in conflict are bundled again at once.
+                    self.api.with(|core, now| core.bundle_refused(now, &root));
+                    self.refused_tmp.insert(root);
+                }
             }
             st.delivered.push((root, r.map_err(|e| format!("{e:?}"))));
         }

@@ -21,6 +21,15 @@ struct Fake {
     blocks: Vec<NodeBlock>,
     mempool: Vec<(String, Vec<u8>)>,
     submitted: Vec<CandidateBundle>,
+    /// `nf_1` of every record of an accepted, unmined bundle, and of other mempool transactions:
+    /// a bundle holding one is refused as ycashd refuses it.
+    held: BTreeSet<[u8; 32]>,
+    /// Runs while `submitbundle` is in flight (the node checks the proofs for minutes).
+    on_submit: Option<Box<dyn FnMut() + Send>>,
+}
+
+fn nfs_of(c: &CandidateBundle) -> Vec<[u8; 32]> {
+    yugen_ref::bundle::Bundle::decode(&c.tx.0).unwrap().records.iter().map(|r| r.transfer.nf[0]).collect()
 }
 
 #[derive(Clone, Default)]
@@ -46,10 +55,24 @@ impl NodeRpc for FakeNode {
         Ok(self.0.lock().unwrap().mempool.iter().find(|m| m.0 == txid).map(|m| m.1.clone()))
     }
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError> {
+        let hook = self.0.lock().unwrap().on_submit.take();
+        if let Some(mut f) = hook {
+            f();
+        }
         let mut g = self.0.lock().unwrap();
         let dup = g.submitted.iter().any(|x| x.root == b.root);
         g.submitted.push(b.clone());
-        Ok(BundleReply { accepted: !dup, txid: Some(hex::encode(b.root.0)), reason: dup.then(|| "duplicate".into()) })
+        if dup {
+            return Ok(BundleReply { accepted: false, txid: None, reason: Some("duplicate".into()) });
+        }
+        let nfs = nfs_of(b);
+        if nfs.iter().any(|n| g.held.contains(n)) {
+            return Ok(BundleReply { accepted: false, txid: None, reason: Some("18: bad-yugen-nullifier-in-mempool".into()) });
+        }
+        g.held.extend(nfs);
+        // The bundle sits in the node's mempool (not a leaf: the sidecar parses nothing from it).
+        g.mempool.push((hex::encode(b.root.0), vec![1, 0, 0, 0, 0]));
+        Ok(BundleReply { accepted: true, txid: Some(hex::encode(b.root.0)), reason: None })
     }
 }
 
@@ -268,4 +291,202 @@ fn min_transfers_delivers_the_merge_not_a_lone_sub() {
     let sub = node.0.lock().unwrap().submitted.clone();
     assert_eq!(sub.len(), 1, "one root");
     assert_eq!(sub[0].transfers, 4, "the merge of two subs of two");
+}
+
+/// Fastnet 2026-12-05: bundle A (two records) was accepted into the node's mempool; a cap over A and
+/// a new sub was then built and delivered, the node refused it (`bad-yugen-nullifier-in-mempool`),
+/// and the new record was never bundled again. Now A's records are reserved until A is mined: the
+/// new record is delivered in a bundle of its own, and no delivered bundle overlaps another.
+/// `race`: the cap over A is planned and proven while A's `submitbundle` is in flight.
+fn delivered_records_stay_reserved(race: bool) {
+    let cfg = Config { max_bundle_transfers: 8, sub_leaves_max: 2, ..Config::default() };
+    let node = FakeNode::default();
+    node.0.lock().unwrap().blocks = (TIP - 130..=TIP).map(|h| node_block(h, 0, vec![], vec![])).collect();
+    let seeded = wallet_view(&cfg, &node);
+    let ts: Vec<Transfer> = (0..3).map(|i| testkit::transfer(900 + i, 1, TIP, true)).collect();
+    let leaf = |t: &Transfer| {
+        let s = testkit::submission(&seeded, t, 80);
+        (tx::build(&s.transfer, &s.proofs.a, &s.proofs.b, tx::leaf_expiry(&s.transfer, TIP + 1).unwrap()), s)
+    };
+    for (i, t) in ts[..2].iter().enumerate() {
+        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), leaf(t).0));
+    }
+    let api = Arc::new(CoreApi::with_clock(Bundler::new(cfg, MockVerifier), clock));
+    let mut sc = Sidecar::new(node.clone(), api.clone(), sidecar::Config { per_block_max: 4, seed_blocks: 130, ..Default::default() });
+    let (raw2, sub2) = leaf(&ts[2]);
+    if race {
+        // While the node checks A: the third record arrives, its sub is proven, a cap over A and it too.
+        let a = api.clone();
+        node.0.lock().unwrap().on_submit = Some(Box::new(move || {
+            a.with(|core, now| core.submit_transfer(now, sub2.clone(), sidecar::FROM_NODE));
+            for _ in 0..8 {
+                advance(11_000);
+                a.tick();
+                a.pump();
+                mine_tasks(&a);
+            }
+            assert!(a.candidates(4).iter().any(|c| c.transfers == 3), "the cap over A was built during the call");
+        }));
+    }
+    sc.step().unwrap();
+    for _ in 0..40 {
+        advance(11_000);
+        sc.step().unwrap();
+        mine_tasks(&api);
+        sc.step().unwrap();
+        if !node.0.lock().unwrap().submitted.is_empty() {
+            break;
+        }
+    }
+    let first = node.0.lock().unwrap().submitted.clone();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].transfers, 2, "A: the first two records");
+    if !race {
+        node.0.lock().unwrap().mempool.push((format!("{:064x}", 2), raw2));
+    }
+    for _ in 0..40 {
+        advance(11_000);
+        sc.step().unwrap();
+        mine_tasks(&api);
+        sc.step().unwrap();
+        if node.0.lock().unwrap().submitted.iter().any(|c| nfs_of(c).contains(&ts[2].nf[0])) {
+            break;
+        }
+    }
+    let sub = node.0.lock().unwrap().submitted.clone();
+    assert_eq!(sub.len(), 2, "A, then a bundle with the third record; nothing refused: {:?}", sub.iter().map(|c| c.transfers).collect::<Vec<_>>());
+    assert_eq!(nfs_of(&sub[1]), vec![ts[2].nf[0]], "the third record alone, not a tree over A");
+}
+
+#[test]
+fn delivered_records_stay_reserved_until_mined() {
+    delivered_records_stay_reserved(false);
+}
+
+#[test]
+fn a_cap_built_over_a_root_in_submitbundle_dies_on_acceptance() {
+    delivered_records_stay_reserved(true);
+}
+
+/// Steps with a pull miner between them until `done` holds or 40 rounds pass.
+fn drive(sc: &mut Sidecar<FakeNode, MockVerifier>, api: &CoreApi<MockVerifier>, node: &FakeNode, done: impl Fn(&Fake) -> bool) {
+    for _ in 0..40 {
+        advance(11_000);
+        sc.step().unwrap();
+        mine_tasks(api);
+        sc.step().unwrap();
+        if done(&node.0.lock().unwrap()) {
+            return;
+        }
+    }
+}
+
+fn leaf_raw(seeded: &Bundler<MockVerifier>, t: &Transfer) -> Vec<u8> {
+    let s = testkit::submission(seeded, t, 80);
+    tx::build(&s.transfer, &s.proofs.a, &s.proofs.b, tx::leaf_expiry(&s.transfer, TIP + 1).unwrap())
+}
+
+/// Two records delivered as A (accepted, in the node's mempool); a third waits beside it.
+fn delivered_pair(seed: u64) -> (FakeNode, Arc<CoreApi<MockVerifier>>, Sidecar<FakeNode, MockVerifier>, Vec<Transfer>, Bundler<MockVerifier>) {
+    let cfg = Config { max_bundle_transfers: 8, sub_leaves_max: 2, ..Config::default() };
+    let node = FakeNode::default();
+    node.0.lock().unwrap().blocks = (TIP - 130..=TIP).map(|h| node_block(h, 0, vec![], vec![])).collect();
+    let seeded = wallet_view(&cfg, &node);
+    let ts: Vec<Transfer> = (0..3).map(|i| testkit::transfer(seed + i, 1, TIP, true)).collect();
+    for (i, t) in ts[..2].iter().enumerate() {
+        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), leaf_raw(&seeded, t)));
+    }
+    let api = Arc::new(CoreApi::with_clock(Bundler::new(cfg, MockVerifier), clock));
+    let mut sc = Sidecar::new(node.clone(), api.clone(), sidecar::Config { per_block_max: 4, seed_blocks: 130, ..Default::default() });
+    sc.step().unwrap();
+    drive(&mut sc, &api, &node, |g| !g.submitted.is_empty());
+    assert_eq!(node.0.lock().unwrap().submitted.len(), 1);
+    // The third record arrives; it is bundled alone while A is held.
+    node.0.lock().unwrap().mempool.push((format!("{:064x}", 2), leaf_raw(&seeded, &ts[2])));
+    drive(&mut sc, &api, &node, |g| g.submitted.len() >= 2);
+    assert_eq!(nfs_of(&node.0.lock().unwrap().submitted[1]), vec![ts[2].nf[0]]);
+    (node, api, sc, ts, seeded)
+}
+
+/// Review 1: the node evicts A (gone from its mempool): A's records are free again and delivered
+/// once more, in a new tree.
+#[test]
+fn a_bundle_the_node_lost_frees_its_records() {
+    let (node, api, mut sc, ts, _) = delivered_pair(1000);
+    {
+        let mut g = node.0.lock().unwrap();
+        let a = hex::encode(g.submitted[0].root.0);
+        g.mempool.retain(|m| m.0 != a);
+        for n in [ts[0].nf[0], ts[1].nf[0]] {
+            g.held.remove(&n);
+        }
+    }
+    drive(&mut sc, &api, &node, |g| g.submitted.len() >= 3);
+    let sub = node.0.lock().unwrap().submitted.clone();
+    assert_eq!(sub.len(), 3, "A's records delivered again");
+    let nfs = nfs_of(&sub[2]);
+    assert!(nfs.contains(&ts[0].nf[0]) && nfs.contains(&ts[1].nf[0]) && !nfs.contains(&ts[2].nf[0]), "not with the third, which the node holds");
+}
+
+/// Review 1: a block applies one of A's records through another transaction (A stays in the node's
+/// mempool, alive by the half rule): A is void, its other record is delivered in a new tree.
+#[test]
+fn a_bundle_with_a_record_applied_elsewhere_frees_the_rest() {
+    let (node, api, mut sc, ts, _) = delivered_pair(1100);
+    {
+        let mut g = node.0.lock().unwrap();
+        g.held.remove(&ts[1].nf[0]);
+        g.blocks.push(node_block(TIP + 1, 0, vec![ts[0].clone()], vec![]));
+        g.mempool.retain(|m| m.0 != format!("{:064x}", 0));
+    }
+    drive(&mut sc, &api, &node, |g| g.submitted.len() >= 3);
+    let sub = node.0.lock().unwrap().submitted.clone();
+    assert_eq!(sub.len(), 3, "the unapplied record delivered again before A expires");
+    assert!(nfs_of(&sub[2]).contains(&ts[1].nf[0]));
+}
+
+/// A tree refused for a nullifier already in the node's mempool (held by another transaction) dies;
+/// its records are kept out of new trees until the next block (review 2: a new record proven meanwhile
+/// does not pull them into a new root that is refused again), then delivered again.
+#[test]
+fn refused_for_a_mempool_nullifier_is_rebuilt_and_delivered_after_the_block() {
+    let cfg = Config { max_bundle_transfers: 8, sub_leaves_max: 2, ..Config::default() };
+    let node = FakeNode::default();
+    node.0.lock().unwrap().blocks = (TIP - 130..=TIP).map(|h| node_block(h, 0, vec![], vec![])).collect();
+    let seeded = wallet_view(&cfg, &node);
+    let ts: Vec<Transfer> = (0..3).map(|i| testkit::transfer(950 + i, 1, TIP, true)).collect();
+    for (i, t) in ts[..2].iter().enumerate() {
+        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), leaf_raw(&seeded, t)));
+    }
+    // Another transaction in the node's mempool spends the first record's nullifier.
+    node.0.lock().unwrap().held.insert(ts[0].nf[0]);
+    let api = Arc::new(CoreApi::with_clock(Bundler::new(cfg, MockVerifier), clock));
+    let mut sc = Sidecar::new(node.clone(), api.clone(), sidecar::Config { per_block_max: 4, seed_blocks: 130, ..Default::default() });
+    sc.step().unwrap();
+    drive(&mut sc, &api, &node, |g| !g.submitted.is_empty());
+    assert_eq!(node.0.lock().unwrap().submitted.len(), 1, "refused once");
+    // A third record arrives and is proven before the block: it is delivered alone, and the refused
+    // records do not join it (a new root over them would be refused again).
+    node.0.lock().unwrap().mempool.push((format!("{:064x}", 2), leaf_raw(&seeded, &ts[2])));
+    drive(&mut sc, &api, &node, |g| g.submitted.len() >= 2);
+    for _ in 0..5 {
+        advance(11_000);
+        sc.step().unwrap();
+        mine_tasks(&api);
+    }
+    sc.step().unwrap();
+    let sub = node.0.lock().unwrap().submitted.clone();
+    assert_eq!(sub.len(), 2, "one refusal, then the third record alone; nothing offered again before the block");
+    assert_eq!(nfs_of(&sub[1]), vec![ts[2].nf[0]]);
+    // The block mines the other transaction: the first record is applied, the node holds it no more.
+    {
+        let mut g = node.0.lock().unwrap();
+        g.held.remove(&ts[0].nf[0]);
+        g.blocks.push(node_block(TIP + 1, 0, vec![ts[0].clone()], vec![]));
+        g.mempool.retain(|m| m.0 != format!("{:064x}", 0));
+    }
+    drive(&mut sc, &api, &node, |g| g.submitted.len() > 2);
+    let sub = node.0.lock().unwrap().submitted.clone();
+    assert_eq!(sub.len(), 3, "delivered again after the block");
+    assert!(nfs_of(&sub[2]).contains(&ts[1].nf[0]));
 }
