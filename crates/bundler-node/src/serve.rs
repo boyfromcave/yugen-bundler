@@ -491,16 +491,22 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             slot = Some(Slot(&self.checks));
         }
         let mut verify_behind = false;
-        let checked = match (first, timeout) {
-            (Some(_), _) => self.node.check_transfer_mode(&raw, name, Checks::Cheap).map(|(n, echo)| {
-                // An older node ran every check (it ignores "checks", no echo): nothing left to verify.
-                verify_behind = echo == Some(Checks::Cheap);
-                n
-            }),
-            (None, Some(t)) => match t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) {
-                Some(left) => self.node.check_transfer_within(&raw, name, left),
-                None => Err(RpcError::Io("deadline".into())),
-            },
+        // A batch item's deadline covers its slot wait and the node check, cheap or full.
+        let left = timeout.map(|t| t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()));
+        let checked = match (first, left) {
+            (_, Some(None)) => Err(RpcError::Io("deadline".into())),
+            (Some(_), left) => {
+                let cheap = match left.flatten() {
+                    Some(l) => self.node.check_transfer_mode_within(&raw, name, Checks::Cheap, l),
+                    None => self.node.check_transfer_mode(&raw, name, Checks::Cheap),
+                };
+                cheap.map(|(n, echo)| {
+                    // An older node ran every check (it ignores "checks", no echo): nothing left to verify.
+                    verify_behind = echo == Some(Checks::Cheap);
+                    n
+                })
+            }
+            (None, Some(Some(l))) => self.node.check_transfer_within(&raw, name, l),
             (None, None) => self.node.check_transfer(&raw, name),
         };
         drop((slot, bslot));
@@ -660,8 +666,6 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     fn verified(&self, key: Key, r: Result<(B32, Option<Checks>), RpcError>) {
         let af = self.admit_first.clone().unwrap_or_default();
         let nf1 = key.0;
-        let mut st = self.af.0.lock().unwrap();
-        let Some(mut v) = st.items.remove(&key) else { return };
         let verdict = match r {
             Ok((_, Some(Checks::Proofs))) => None,
             // No proofs verdict: asked again until `give_up`, never handed to the core.
@@ -669,15 +673,29 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             Err(RpcError::Node(code, m)) => Some(refusal_of(code, &m)),
             Err(_) => Some(TransferRefusal::Busy),
         };
+        // A verdict on these bytes is remembered before the item leaves the verifying set, so a
+        // status read never falls between the two (no answer at all).
+        if let Some(why @ (TransferRefusal::BadProof | TransferRefusal::Malformed | TransferRefusal::WrongRoute)) = verdict {
+            self.remember_refusal(key, why);
+        }
+        let mut st = self.af.0.lock().unwrap();
+        let mut r_core = None;
+        if verdict.is_none() {
+            // Passed: the item stays in the verifying set until the core holds it (or refused it),
+            // so `verifying()` and `gettransferstatus` never see it in neither place.
+            let Some(sub) = st.items.get(&key).map(|v| v.leaf.submission.clone()) else { return };
+            drop(st);
+            r_core = Some(self.api.with(|b, now| {
+                let r = b.submit_transfer(now, sub, FROM_WALLET);
+                b.poll(now);
+                r
+            }));
+            st = self.af.0.lock().unwrap();
+        }
+        let Some(mut v) = st.items.remove(&key) else { return };
         let drop_reason = match verdict {
             None => {
-                drop(st);
-                let r = self.api.with(|b, now| {
-                    let r = b.submit_transfer(now, v.leaf.submission.clone(), FROM_WALLET);
-                    b.poll(now);
-                    r
-                });
-                let mut st = self.af.0.lock().unwrap();
+                let r = r_core.take().unwrap();
                 match r.outcome {
                     // In the core: other copies under this nf_1 are moot.
                     bundler_core::Admit::Accepted { .. } | bundler_core::Admit::AlreadyHeld => {
@@ -707,11 +725,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                 }
                 WireDrop::Expired
             }
-            Some(why @ (TransferRefusal::BadProof | TransferRefusal::Malformed | TransferRefusal::WrongRoute)) => {
-                // A verdict on these bytes: remembered, and charged to the submitter's credential.
-                drop(st);
-                self.remember_refusal(key, why);
-                st = self.af.0.lock().unwrap();
+            Some(TransferRefusal::BadProof | TransferRefusal::Malformed | TransferRefusal::WrongRoute) => {
+                // A verdict on these bytes: remembered (above), and charged to the submitter's credential.
                 self.strike(&mut st, &v.cred);
                 WireDrop::BadProof
             }

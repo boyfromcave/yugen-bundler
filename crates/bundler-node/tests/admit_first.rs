@@ -39,6 +39,8 @@ struct ModeNode {
     full_calls: Arc<AtomicUsize>,
     cheap_calls: Arc<AtomicUsize>,
     proof_calls: Arc<AtomicUsize>,
+    /// The deadlines a cheap check was given (`check_transfer_mode_within`).
+    within: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl ModeNode {
@@ -47,7 +49,7 @@ impl ModeNode {
             std::thread::sleep(proof);
             if bad { Err("REJECT proof A: MerkleRootMismatch".into()) } else { Ok(()) }
         });
-        Self { cheap, prove, refuse: Default::default(), old: false, lazy: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default() }
+        Self { cheap, prove, refuse: Default::default(), old: false, lazy: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default(), within: Default::default() }
     }
     fn proofs(&self, tx: &[u8]) -> Result<(), RpcError> {
         let bad = self.refuse.lock().unwrap().contains(tx);
@@ -76,6 +78,15 @@ impl NodeRpc for ModeNode {
         self.full_calls.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(self.cheap);
         self.proofs(tx).map(|_| [0; 32])
+    }
+    fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, timeout: Duration) -> Result<([u8; 32], Option<Checks>), RpcError> {
+        self.within.lock().unwrap().push(timeout);
+        // A node slower than the deadline: the client gives up at the deadline, as the RPC client does.
+        if checks == Checks::Cheap && !self.old && self.cheap > timeout {
+            std::thread::sleep(timeout);
+            return Err(RpcError::Io("timed out".into()));
+        }
+        self.check_transfer_mode(tx, route, checks)
     }
     fn check_transfer_mode(&self, tx: &[u8], route: &str, checks: Checks) -> Result<([u8; 32], Option<Checks>), RpcError> {
         if self.old {
@@ -432,7 +443,7 @@ fn hundred_admitted_then_verified() {
             }), format!("fake proof {ms} ms on {workers} workers"))
         }
     };
-    let node = ModeNode { cheap, prove, refuse: Default::default(), old: false, lazy: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default() };
+    let node = ModeNode { cheap, prove, refuse: Default::default(), old: false, lazy: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default(), within: Default::default() };
     let (wallet, api, fed) = setup(node, Some(af(workers)));
     let reqs: Vec<_> = (0..n).map(|i| SubmitTransfer::Leaf { tx: Bytes(leaf(&wallet, 5000 + i).1) }).collect();
     let t = Instant::now();
@@ -444,4 +455,30 @@ fn hundred_admitted_then_verified() {
     assert_eq!(api.with(|c, _| c.mempool.entries.len()), n as usize);
     eprintln!("{n} transfers ({what}, cheap check {} ms, 8 at once): admitted in {:.2} s, all verified in {:.2} s", cheap.as_millis(), admitted.as_secs_f64(), verified.as_secs_f64());
     assert!(admitted < Duration::from_secs(5), "admitted in {admitted:?}");
+}
+
+#[test]
+fn the_cheap_check_has_the_batch_item_deadline() {
+    let node = ModeNode::sleeping(Duration::from_secs(5), Duration::from_millis(1));
+    // No verifiers needed for the cheap step: a fed with a short item deadline and one batch slot.
+    let (wallet, api, _) = setup(node.clone(), None);
+    let mut f = NodeFed::new(api, node.clone());
+    f.batch_checks = 1;
+    f.batch_check_timeout = Duration::from_millis(150);
+    f.admit_first = Some(af(1));
+    let f = Arc::new(f);
+    f.start_verifiers();
+    let leaves: Vec<_> = (0..3).map(|i| leaf(&wallet, 900 + i)).collect();
+    let t = Instant::now();
+    let r = f.submit_transfers(leaves.iter().map(|(_, raw)| SubmitTransfer::Leaf { tx: Bytes(raw.clone()) }).collect());
+    // One slot, three items: the first runs out its deadline in the cheap check, the others in the
+    // slot wait; nobody waits for the 5 s node.
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    for r in &r {
+        let r = r.as_ref().unwrap();
+        assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::Busy)));
+    }
+    let w = node.within.lock().unwrap().clone();
+    assert!(!w.is_empty() && w.iter().all(|d| *d <= Duration::from_millis(150)), "{w:?}");
+    assert_eq!(f.verifying(), 0);
 }

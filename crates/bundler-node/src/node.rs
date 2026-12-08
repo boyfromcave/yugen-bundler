@@ -66,6 +66,10 @@ pub trait NodeRpc {
     fn check_transfer_mode(&self, tx: &[u8], route: &str, _checks: Checks) -> Result<(B32, Option<Checks>), RpcError> {
         self.check_transfer(tx, route).map(|nf1| (nf1, None))
     }
+    /// [`NodeRpc::check_transfer_mode`] with its own deadline (a batch item's remaining time).
+    fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, _timeout: std::time::Duration) -> Result<(B32, Option<Checks>), RpcError> {
+        self.check_transfer_mode(tx, route, checks)
+    }
     /// `gettxout <txid> <n> true`: whether a deposit's input coin is still unspent, its spends in
     /// the mempool counted. `txid` in transaction (internal) byte order. The default: unspent.
     fn coin_unspent(&self, _txid: &[u8; 32], _index: u32) -> Result<bool, RpcError> {
@@ -153,11 +157,15 @@ impl NodeRpc for Ycashd {
     }
 
     fn check_transfer_mode(&self, tx: &[u8], route: &str, checks: Checks) -> Result<(B32, Option<Checks>), RpcError> {
+        self.check_transfer_mode_within(tx, route, checks, self.0.timeout.max(CHECK_TRANSFER_TIMEOUT))
+    }
+
+    fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>), RpcError> {
         let mode = match checks {
             Checks::Cheap => "cheap",
             Checks::Proofs => "proofs",
         };
-        let c = Client { timeout: self.0.timeout.max(CHECK_TRANSFER_TIMEOUT), ..self.0.clone() };
+        let c = Client { timeout, ..self.0.clone() };
         let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route, "checks": mode}]))?;
         if v["ok"].as_bool() != Some(true) {
             return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
