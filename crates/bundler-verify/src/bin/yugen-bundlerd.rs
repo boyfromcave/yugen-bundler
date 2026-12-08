@@ -8,7 +8,7 @@
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60]] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
-//!         [--admit-first [--proof-checks 2] [--verify-queue-max 4096] [--bad-proof-probation 4] [--bad-proof-ban 16] [--bad-proof-window-s 600]]
+//!         [--admit-first [--proof-checks 2] [--verify-queue-max 4096] [--bad-proof-probation 4] [--bad-proof-ban 16] [--bad-proof-ban-total 64] [--bad-proof-window-s 600]] [--trust-forwarded]
 
 use bundler_core::api::CoreApi;
 use bundler_core::b2proc::{self, B2Config, B2Process};
@@ -28,7 +28,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches("--").to_string();
-        if k == "no-system-a" || k == "wallet-trust-forwarded" {
+        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" {
             o.insert(k, "1".into());
             i += 1;
         } else {
@@ -110,6 +110,7 @@ fn main() {
             queue_max: num("verify-queue-max", d.queue_max as u64) as usize,
             probation: num("bad-proof-probation", d.probation as u64) as usize,
             ban: num("bad-proof-ban", d.ban as u64) as usize,
+            ban_total: num("bad-proof-ban-total", d.ban_total as u64) as usize,
             window: Duration::from_secs(num("bad-proof-window-s", d.window.as_secs())),
             ..d
         });
@@ -121,6 +122,8 @@ fn main() {
         batch_max: num("batch-max", bundler_rpc::BATCH_MAX as u64) as usize,
         batch_body_max: num("batch-body-max", bundler_rpc::BATCH_BODY_MAX as u64) as usize,
         batch_inflight: (num("batch-inflight", bundler_rpc::BATCH_INFLIGHT as u64) as usize).max(1),
+        // Behind a proxy: admit-first penalties key clients by the last X-Forwarded-For entry.
+        trust_forwarded: o.contains_key("trust-forwarded"),
         ..Default::default()
     };
     if rpc_cfg.auth.is_none() {
@@ -153,6 +156,7 @@ fn main() {
         sc.root_check = Some(Box::new(move |c| p.verify_root(0, c.depth, &c.root, &c.proof_b).is_ok()));
     }
     let mut last = (usize::MAX, 0, 0, 0);
+    let mut last_v = 0usize;
     let every = Duration::from_millis(num("interval-ms", 1000));
     loop {
         match sc.step() {
@@ -161,9 +165,12 @@ fn main() {
                     eprintln!("absorb {t} -> {a:?}");
                 }
                 let plan = api.with(|c, _| (c.nodes.len(), c.stats.subs_built, c.ready_tasks(), c.mempool.entries.len()));
-                if plan != last {
-                    eprintln!("planner: nodes {} subs_built {} ready_tasks {} mempool {}", plan.0, plan.1, plan.2, plan.3);
+                // Admit first: transfers waiting for their proof check, and the oldest one's age.
+                let (vn, vold) = fed.verifying_stats();
+                if plan != last || vn > 0 || last_v > 0 {
+                    eprintln!("planner: nodes {} subs_built {} ready_tasks {} mempool {} verifying {} oldest_s {:.1}", plan.0, plan.1, plan.2, plan.3, vn, vold.as_secs_f64());
                     last = plan;
+                    last_v = vn;
                 }
                 for (r, res) in &st.delivered {
                     eprintln!("bundle {} -> {:?}", r.iter().map(|b| format!("{b:02x}")).collect::<String>(), res);

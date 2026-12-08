@@ -808,7 +808,8 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
             }
         }
     }
-    let result = dispatch(api, cfg, method, params);
+    // The client key travels with the call (admit-first penalties are per client, docs/admit-first.md).
+    let result = bundler_proto::with_client(client, || dispatch(api, cfg, method, params));
     if method == "submittransfer" {
         if let (Ok(r), Some(ip)) = (&result, client) {
             // A new admission fills the reserved slot; a duplicate or a refusal releases it.

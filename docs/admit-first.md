@@ -50,14 +50,32 @@ Three changes; test on the current host, scale only if needed.
 bundler spend proof CPU on garbage without waiting for it. Bounds:
 - The credentialed listener only. The open `/wallet` route keeps the synchronous check (decision
   below): anonymous callers cannot be charged, only rate-limited per IP.
-- Per credential: every bad-proof verdict counts. At `--bad-proof-probation` (default 4) within
-  `--bad-proof-window-s` (600 s) the credential loses admit-first: its submissions get the full
-  synchronous check again, so a bad proof costs the sender the wait it costs today. At
-  `--bad-proof-ban` (default 16) within the window it is refused (`busy`) until the window ends.
-  The listener has one credential today (`--auth`), so "per credential" is that one; the counter is
-  keyed by a credential name, ready for several.
+- Per client within the credential: every bad-proof verdict counts against the submitting client,
+  keyed `<credential>@<address>`, where the address is the client key the open route already uses
+  (the socket peer, or with `--trust-forwarded` behind the proxy the last `X-Forwarded-For` entry;
+  IPv6 by its /64). At `--bad-proof-probation` (default 4) within `--bad-proof-window-s` (600 s)
+  that client loses admit-first: its submissions get the full synchronous check again, so a bad
+  proof costs the sender the wait it costs today. At `--bad-proof-ban` (default 16) within the window
+  it is refused (`busy`) until the window ends.
+- **The shared-credential limit.** The listener has one credential (`--auth`), shared by every
+  caller. Counted per credential alone, one bad client would put every honest caller on probation,
+  then ban them for up to the window (600 s). Counting per address confines the penalty to the
+  client that sent the bad proofs. Addresses are cheap to rotate, so a credential-wide total caps
+  them: at `--bad-proof-ban-total` (default 64) verdicts within the window, across all addresses,
+  the whole credential is banned as before. A credential holder rotating addresses therefore buys
+  at most 64 free bad proofs per window, the same order as before; honest callers are hit only by
+  that total. Behind a proxy, `--trust-forwarded` is required (else every caller is the proxy's one
+  address and the limit is per credential again), and the listener must be reachable only by it.
 - The verifying set is bounded (`--verify-queue-max`, default 4096): a full set answers `busy`.
 - The node's proof pool is bounded by `-yugencheckworkers`; `busy` from it is retried, not a verdict.
+- A pass counts only when the node's reply echoes `"checks": "proofs"`. A node that ignored the
+  mode (or ran the cheap checks alone) has verified nothing: the answer is treated as `busy`,
+  asked again, and dropped (`expired`) after the give-up time; it never reaches the core.
+
+**Watching the verifying set.** The planner log line carries `verifying <n> oldest_s <age>`: how
+many transfers are admitted and not yet verified, and how long the oldest has waited
+(`NodeFed::verifying_stats`). It is printed every interval while the set is non-empty. An oldest age
+near a block time (75 s) means the proof pool is the bottleneck (see "Capacity").
 
 **A failed sub-bundle that does not name its bad leaf.** If an unverified leaf reached a sub-bundle,
 the prover's failure (or the node's refusal of the bundle) would not say which leaf was bad, and the
@@ -103,9 +121,16 @@ Real fast-testnet leaves (prebuilt verify requests):
   (70.7 s with x1). Verification, not admission, now sets the pace: ~5.2 verified/s on 4 workers,
   so 1,500 a 75 s block needs ~20 workers' worth of cores (or the bundler sizes blocks to it).
 
+## Capacity
+
+One proof check takes ~1.5 CPU-s, so a worker is about two vCPU's worth of load once the node's own
+work is counted. An 8-vCPU host runs about 4 workers, ~5 verified/s, ~375 transfers per 75 s block.
+The 1,500-per-block target (1,500 / 75 s = 20 verified/s) needs about 32 vCPU (~16 workers on
+`-yugencheckworkers` and `--proof-checks`), or the bundler sizes its blocks to what it verifies.
+
 ## What would reverse it
 
-- Bad proofs from credential holders in practice (the probation counter trips): drop admit-first for
+- Bad proofs from credential holders in practice (the probation counter or the credential total trips): drop admit-first for
   that listener, keep the persistent verifier (B), which alone halves the check time.
 - The proof pool keeps the verifying set long (wallets see `verifying` for more than a block):
   raise `-yugencheckworkers` and `--proof-checks`, or verify in the bundler (E).

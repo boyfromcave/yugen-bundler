@@ -34,6 +34,8 @@ struct ModeNode {
     prove: Prover,
     refuse: Arc<Mutex<HashSet<Vec<u8>>>>,
     old: bool,
+    /// Answers a "proofs" call as if it had ignored the mode: cheap checks only, echo "cheap".
+    lazy: bool,
     full_calls: Arc<AtomicUsize>,
     cheap_calls: Arc<AtomicUsize>,
     proof_calls: Arc<AtomicUsize>,
@@ -45,7 +47,7 @@ impl ModeNode {
             std::thread::sleep(proof);
             if bad { Err("REJECT proof A: MerkleRootMismatch".into()) } else { Ok(()) }
         });
-        Self { cheap, prove, refuse: Default::default(), old: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default() }
+        Self { cheap, prove, refuse: Default::default(), old: false, lazy: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default() }
     }
     fn proofs(&self, tx: &[u8]) -> Result<(), RpcError> {
         let bad = self.refuse.lock().unwrap().contains(tx);
@@ -75,19 +77,22 @@ impl NodeRpc for ModeNode {
         std::thread::sleep(self.cheap);
         self.proofs(tx).map(|_| [0; 32])
     }
-    fn check_transfer_mode(&self, tx: &[u8], route: &str, checks: Checks) -> Result<([u8; 32], bool), RpcError> {
+    fn check_transfer_mode(&self, tx: &[u8], route: &str, checks: Checks) -> Result<([u8; 32], Option<Checks>), RpcError> {
         if self.old {
-            return self.check_transfer(tx, route).map(|n| (n, true));
+            return self.check_transfer(tx, route).map(|n| (n, None));
         }
         std::thread::sleep(self.cheap);
         match checks {
             Checks::Cheap => {
                 self.cheap_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(([0; 32], false))
+                Ok(([0; 32], Some(Checks::Cheap)))
             }
             Checks::Proofs => {
                 self.proof_calls.fetch_add(1, Ordering::SeqCst);
-                self.proofs(tx).map(|_| ([0; 32], true))
+                if self.lazy {
+                    return Ok(([0; 32], Some(Checks::Cheap)));
+                }
+                self.proofs(tx).map(|_| ([0; 32], Some(Checks::Proofs)))
             }
         }
     }
@@ -249,19 +254,82 @@ fn bad_proofs_put_the_credential_on_probation_then_ban_it() {
     for _ in 0..2 {
         assert!(send_bad().1.accepted, "admitted first while in good standing");
     }
-    assert_eq!(fed.standing("auth"), Standing::Probation);
+    assert_eq!(fed.standing("auth@-"), Standing::Probation);
     // On probation: the synchronous full check, refused at once like today.
     let full = node.full_calls.load(Ordering::SeqCst);
     let (_, r) = send_bad();
     assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::BadProof)));
     assert_eq!(node.full_calls.load(Ordering::SeqCst), full + 1);
     // Still counted: the third bad proof bans the credential.
-    assert_eq!(fed.standing("auth"), Standing::Banned);
+    assert_eq!(fed.standing("auth@-"), Standing::Banned);
     let calls = node.cheap_calls.load(Ordering::SeqCst) + node.full_calls.load(Ordering::SeqCst);
     let (_, good) = leaf(&wallet, 900);
     let r = fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(good) }).unwrap();
     assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::Busy)));
     assert_eq!(node.cheap_calls.load(Ordering::SeqCst) + node.full_calls.load(Ordering::SeqCst), calls, "a banned credential costs no node check");
+}
+
+/// One shared credential, two client addresses: the bad one is banned, the honest one keeps
+/// admit-first; the credential-wide total still caps many addresses.
+#[test]
+fn penalties_are_per_client_address_with_a_credential_cap() {
+    use std::net::IpAddr;
+    let node = ModeNode::sleeping(Duration::from_millis(1), Duration::from_millis(2));
+    let (wallet, _api, fed) = setup(node.clone(), Some(AdmitFirst { probation: 2, ban: 3, ban_total: 5, ..af(1) }));
+    let bad_ip: IpAddr = "2001:db8:1:2::7".parse().unwrap();
+    let mut seed = 1100;
+    let mut send = |ip: IpAddr, bad: bool| {
+        let (_, raw) = leaf(&wallet, seed);
+        seed += 1;
+        if bad {
+            node.refuse.lock().unwrap().insert(raw.clone());
+        }
+        let r = bundler_proto::with_client(Some(ip), || fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw) }).unwrap());
+        drain(&fed, Duration::from_secs(5));
+        r
+    };
+    for _ in 0..3 {
+        send(bad_ip, true);
+    }
+    assert_eq!(fed.standing(&format!("auth@{bad_ip}")), Standing::Banned);
+    // The client key is what the RPC server hands over (IPv6 by /64): the banned client.
+    let r = send(bad_ip, false);
+    assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::Busy)));
+    // An honest caller on the same credential is untouched: admitted first.
+    let honest: IpAddr = "192.0.2.10".parse().unwrap();
+    let cheap = node.cheap_calls.load(Ordering::SeqCst);
+    let r = send(honest, false);
+    assert!(r.accepted && r.reason.is_none());
+    assert_eq!(node.cheap_calls.load(Ordering::SeqCst), cheap + 1, "admitted on the cheap checks");
+    assert_eq!(fed.standing("auth@192.0.2.10"), Standing::Good);
+    // Many addresses, one bad proof each: the credential total (5) bans every client.
+    for i in 0..2 {
+        send(format!("198.51.100.{i}").parse().unwrap(), true);
+    }
+    assert_eq!(fed.standing("auth@192.0.2.10"), Standing::Banned);
+    let r = send(honest, false);
+    assert_eq!((r.accepted, r.reason), (false, Some(TransferRefusal::Busy)));
+}
+
+/// A node that answers a "proofs" call without echoing "proofs" has not verified anything: the
+/// transfer never reaches the core, and is dropped (`expired`) after `give_up`.
+#[test]
+fn a_proofs_pass_needs_the_proofs_echo() {
+    let mut node = ModeNode::sleeping(Duration::from_millis(1), Duration::from_millis(1));
+    node.lazy = true;
+    let (wallet, api, fed) = setup(node.clone(), Some(AdmitFirst { give_up: Duration::from_millis(200), ..af(1) }));
+    let (nf1, raw) = leaf(&wallet, 1200);
+    assert!(fed.submit_transfer(SubmitTransfer::Leaf { tx: Bytes(raw) }).unwrap().accepted);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!held(&api, &nf1));
+    let (n, oldest) = fed.verifying_stats();
+    assert_eq!(n, 1);
+    assert!(oldest >= Duration::from_millis(40), "{oldest:?}");
+    drain(&fed, Duration::from_secs(5));
+    assert!(!held(&api, &nf1), "a cheap answer to a proofs call never counts as verified");
+    assert!(node.proof_calls.load(Ordering::SeqCst) >= 2, "asked again");
+    assert_eq!(status(&fed, &nf1), TransferStatus::Dropped { reason: DropReason::Expired });
+    assert_eq!(fed.verifying_stats(), (0, Duration::ZERO));
 }
 
 #[test]
@@ -364,7 +432,7 @@ fn hundred_admitted_then_verified() {
             }), format!("fake proof {ms} ms on {workers} workers"))
         }
     };
-    let node = ModeNode { cheap, prove, refuse: Default::default(), old: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default() };
+    let node = ModeNode { cheap, prove, refuse: Default::default(), old: false, lazy: false, full_calls: Default::default(), cheap_calls: Default::default(), proof_calls: Default::default() };
     let (wallet, api, fed) = setup(node, Some(af(workers)));
     let reqs: Vec<_> = (0..n).map(|i| SubmitTransfer::Leaf { tx: Bytes(leaf(&wallet, 5000 + i).1) }).collect();
     let t = Instant::now();

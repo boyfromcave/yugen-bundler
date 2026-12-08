@@ -98,10 +98,16 @@ pub struct AdmitFirst {
     /// Copies with different bytes under one `nf_1` verifying at once, at most (a bad copy cannot
     /// squat on someone's `nf_1`; the first copy that verifies wins).
     pub copies_per_nf: usize,
-    /// Bad-proof verdicts within `window` that put a credential on probation (full synchronous checks).
+    /// Bad-proof verdicts within `window` that put a client on probation (full synchronous checks).
+    /// Counted per client address within the credential (the RPC server's client key: socket peer,
+    /// or the trusted proxy's last `X-Forwarded-For` entry; IPv6 by /64), so one bad client never
+    /// penalises the honest callers sharing the credential.
     pub probation: usize,
-    /// Bad-proof verdicts within `window` that ban a credential (`busy`) until they age out.
+    /// Bad-proof verdicts within `window` that ban a client (`busy`) until they age out.
     pub ban: usize,
+    /// Bad-proof verdicts within `window` across every client of the credential that ban the whole
+    /// credential: many addresses cannot each spend a client's allowance.
+    pub ban_total: usize,
     pub window: Duration,
     /// A transfer the node keeps answering `busy` for (or cannot be reached about) this long is dropped
     /// (`expired`): never a verdict on its proofs.
@@ -112,7 +118,7 @@ pub struct AdmitFirst {
 
 impl Default for AdmitFirst {
     fn default() -> Self {
-        Self { proof_checks: 2, queue_max: 4096, copies_per_nf: 4, probation: 4, ban: 16, window: Duration::from_secs(600), give_up: Duration::from_secs(600), retry: Duration::from_millis(200) }
+        Self { proof_checks: 2, queue_max: 4096, copies_per_nf: 4, probation: 4, ban: 16, ban_total: 64, window: Duration::from_secs(600), give_up: Duration::from_secs(600), retry: Duration::from_millis(200) }
     }
 }
 
@@ -120,7 +126,7 @@ impl Default for AdmitFirst {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
     Good,
-    /// Admit-first withdrawn: full synchronous checks.
+    /// Admit-first withdrawn for this client: full synchronous checks.
     Probation,
     /// Refused (`busy`).
     Banned,
@@ -130,6 +136,7 @@ struct Verifying {
     leaf: tx::LeafTx,
     raw: Vec<u8>,
     route: &'static str,
+    /// The client the submission is charged to (`<credential>@<address>`).
     cred: String,
     since: Instant,
     next_try: Instant,
@@ -253,7 +260,8 @@ impl Drop for BatchSlot<'_> {
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> BundlerApi for NodeFed<V, N> {
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
         // The credentialed listener: admit first when configured (docs/admit-first.md).
-        self.submit_inner(req, None, false, Some(&self.credential))
+        let who = self.client_id();
+        self.submit_inner(req, None, false, Some(&who))
     }
     fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
         self.submit_batch(reqs)
@@ -376,13 +384,15 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         let todo: Vec<(usize, SubmitTransfer)> = reqs.into_iter().enumerate().filter(|(i, _)| dup_of[*i].is_none()).collect();
         let workers = self.batch_checks.max(1).min(todo.len().max(1));
         let queue = Mutex::new(todo.into_iter());
+        // The caller's client key, read on this thread before the workers start.
+        let who = self.client_id();
         let out: Mutex<Vec<Option<Result<SubmitTransferReply, ApiError>>>> = Mutex::new((0..n).map(|_| None).collect());
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
                     let Some((i, req)) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
                     // A panicking item answers an error; the rest of the batch completes.
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.submit_inner(req, Some(self.batch_check_timeout), true, Some(&self.credential))))
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.submit_inner(req, Some(self.batch_check_timeout), true, Some(&who))))
                         .unwrap_or_else(|_| Err(ApiError::new(codes::INTERNAL, "item check failed")));
                     out.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
                 });
@@ -482,9 +492,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         }
         let mut verify_behind = false;
         let checked = match (first, timeout) {
-            (Some(_), _) => self.node.check_transfer_mode(&raw, name, Checks::Cheap).map(|(n, proofs_done)| {
-                // An older node ran every check (it ignores "checks"): nothing left to verify.
-                verify_behind = !proofs_done;
+            (Some(_), _) => self.node.check_transfer_mode(&raw, name, Checks::Cheap).map(|(n, echo)| {
+                // An older node ran every check (it ignores "checks", no echo): nothing left to verify.
+                verify_behind = echo == Some(Checks::Cheap);
                 n
             }),
             (None, Some(t)) => match t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) {
@@ -515,7 +525,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                 self.remember_refusal(key, why);
                 // A credential on probation keeps counting toward its ban (docs/admit-first.md).
                 if let (Some(_), Some(c), TransferRefusal::BadProof) = (&self.admit_first, cred, why) {
-                    self.af.0.lock().unwrap().strikes.entry(c.to_string()).or_default().push_back(Instant::now());
+                    self.strike(&mut self.af.0.lock().unwrap(), c);
                 }
                 return reply(nf1, false, Some(why));
             }
@@ -548,17 +558,48 @@ fn nf1_of(r: &SubmitTransfer) -> Option<B32> {
 }
 
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> NodeFed<V, N> {
-    /// The credential's standing from its bad-proof verdicts within the window.
-    pub fn standing(&self, cred: &str) -> Standing {
+    /// The calling client's penalty key, `<credential>@<address>` (the RPC server's client key on
+    /// this thread, [`bundler_proto::current_client`]; `-` when it named none).
+    pub fn client_id(&self) -> String {
+        match bundler_proto::current_client() {
+            Some(ip) => format!("{}@{ip}", self.credential),
+            None => format!("{}@-", self.credential),
+        }
+    }
+
+    /// The credential-wide strike key of a client key.
+    fn total_key(who: &str) -> String {
+        format!("{}*", who.split_once('@').map_or(who, |(c, _)| c))
+    }
+
+    /// One bad-proof verdict charged to `who` and to its credential's total.
+    fn strike(&self, st: &mut AfState, who: &str) {
+        let now = Instant::now();
+        st.strikes.entry(who.to_string()).or_default().push_back(now);
+        st.strikes.entry(Self::total_key(who)).or_default().push_back(now);
+    }
+
+    /// A client's standing from its bad-proof verdicts within the window: its own (probation, ban),
+    /// and its credential's total across every client (ban at `ban_total`).
+    pub fn standing(&self, who: &str) -> Standing {
         let Some(af) = &self.admit_first else { return Standing::Good };
         let mut st = self.af.0.lock().unwrap();
-        let Some(q) = st.strikes.get_mut(cred) else { return Standing::Good };
-        while q.front().is_some_and(|t| t.elapsed() >= af.window) {
-            q.pop_front();
-        }
-        if q.len() >= af.ban {
+        let mut live = |k: &str| -> usize {
+            let Some(q) = st.strikes.get_mut(k) else { return 0 };
+            while q.front().is_some_and(|t| t.elapsed() >= af.window) {
+                q.pop_front();
+            }
+            let n = q.len();
+            if n == 0 {
+                st.strikes.remove(k);
+            }
+            n
+        };
+        let total = live(&Self::total_key(who));
+        let own = live(who);
+        if own >= af.ban || total >= af.ban_total.max(1) {
             Standing::Banned
-        } else if q.len() >= af.probation {
+        } else if own >= af.probation {
             Standing::Probation
         } else {
             Standing::Good
@@ -568,6 +609,14 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     /// Transfers admitted and not yet verified.
     pub fn verifying(&self) -> usize {
         self.af.0.lock().unwrap().items.len()
+    }
+
+    /// The verifying set: how many transfers wait for their proof check, and the oldest one's age
+    /// since admission (logged by the planner, docs/admit-first.md).
+    pub fn verifying_stats(&self) -> (usize, Duration) {
+        let st = self.af.0.lock().unwrap();
+        let oldest = st.items.values().map(|v| v.since.elapsed()).max().unwrap_or_default();
+        (st.items.len(), oldest)
     }
 
     /// Starts the background proof checks (`proof_checks` threads; docs/admit-first.md). Each takes the
@@ -606,13 +655,17 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     }
 
     /// The node's answer on a verifying transfer's proofs.
-    fn verified(&self, key: Key, r: Result<(B32, bool), RpcError>) {
+    /// A pass counts only when the node echoed `"checks": "proofs"`: a node that ignored the mode
+    /// (or ran the cheap checks alone) has not verified the proofs.
+    fn verified(&self, key: Key, r: Result<(B32, Option<Checks>), RpcError>) {
         let af = self.admit_first.clone().unwrap_or_default();
         let nf1 = key.0;
         let mut st = self.af.0.lock().unwrap();
         let Some(mut v) = st.items.remove(&key) else { return };
         let verdict = match r {
-            Ok(_) => None,
+            Ok((_, Some(Checks::Proofs))) => None,
+            // No proofs verdict: asked again until `give_up`, never handed to the core.
+            Ok(_) => Some(TransferRefusal::Busy),
             Err(RpcError::Node(code, m)) => Some(refusal_of(code, &m)),
             Err(_) => Some(TransferRefusal::Busy),
         };
@@ -659,7 +712,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                 drop(st);
                 self.remember_refusal(key, why);
                 st = self.af.0.lock().unwrap();
-                st.strikes.entry(v.cred.clone()).or_default().push_back(Instant::now());
+                self.strike(&mut st, &v.cred);
                 WireDrop::BadProof
             }
             Some(TransferRefusal::AnchorWindow) => WireDrop::Expired,
