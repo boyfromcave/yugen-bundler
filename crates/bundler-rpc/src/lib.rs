@@ -33,6 +33,10 @@ pub const BATCH_MAX: usize = 128;
 /// decoded bytes at once (about three times the body), so the cap bounds one call's memory near
 /// 100 MB; a client splits a larger batch by bytes (decision record docs/batch-submit.md). Every
 /// other method keeps `body_max`.
+/// `submittransfers` calls in progress at once, by default (`--batch-inflight`); one more is
+/// answered HTTP 503 `busy`. A call holds about four times its body while it runs.
+pub const BATCH_INFLIGHT: usize = 4;
+
 pub const BATCH_BODY_MAX: usize = 32 << 20;
 
 /// A per-client token bucket: `burst` tokens, refilled at `per_sec`. Every request costs one token
@@ -91,6 +95,8 @@ pub struct Config {
     pub batch_max: usize,
     /// The body cap of a `submittransfers` call (other methods keep `body_max`).
     pub batch_body_max: usize,
+    /// `submittransfers` calls in progress at once at most; more answer 503 `busy`.
+    pub batch_inflight: usize,
 }
 
 impl Config {
@@ -111,6 +117,7 @@ impl Config {
             read_timeout: Some(Duration::from_secs(10)),
             batch_max: 0,
             batch_body_max: 0,
+            batch_inflight: 0,
         }
     }
 }
@@ -134,6 +141,8 @@ struct Guards {
     pending: Mutex<HashMap<IpAddr, Pending>>,
     /// (requests, submissions) in flight per client.
     active: Mutex<HashMap<IpAddr, (usize, usize)>>,
+    /// `submittransfers` calls in progress.
+    batches: AtomicUsize,
 }
 
 /// The client key: an IPv6 address by its /64 (one host usually holds a whole /64).
@@ -414,6 +423,7 @@ impl Default for Config {
             read_timeout: None,
             batch_max: BATCH_MAX,
             batch_body_max: BATCH_BODY_MAX,
+            batch_inflight: BATCH_INFLIGHT,
         }
     }
 }
@@ -767,6 +777,15 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
     if body.len() > cfg.body_max && method != "submittransfers" {
         return req.respond(413, envelope(v2, id, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
     }
+    let mut batch_slot = None;
+    if method == "submittransfers" && batch_served(cfg) {
+        if guards.batches.fetch_add(1, Ordering::SeqCst) >= cfg.batch_inflight.max(1) {
+            guards.batches.fetch_sub(1, Ordering::SeqCst);
+            return req.respond(503, envelope(v2, id, Err(ApiError::new(codes::INTERNAL, "busy: too many submittransfers calls in progress"))));
+        }
+        batch_slot = Some(BatchCall(&guards.batches));
+    }
+    drop(body);
     let mut submit_slot = None;
     let mut reserved = None;
     if method == "submittransfer" {
@@ -807,6 +826,7 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
     }
     drop(reserved);
     drop(submit_slot);
+    drop(batch_slot);
     let status = match &result {
         Err(e) if !v2 && e.code == codes::METHOD_NOT_FOUND => 404,
         Err(_) if !v2 => 500,
@@ -1009,6 +1029,14 @@ pub fn base64(b: &[u8]) -> String {
         }
     }
     s
+}
+
+/// A `submittransfers` call in progress; released on drop.
+struct BatchCall<'a>(&'a AtomicUsize);
+impl Drop for BatchCall<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]

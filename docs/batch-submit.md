@@ -11,10 +11,15 @@ is 100 transfers arriving at once and the bundler handling them; a harness must 
 
 A method `submittransfers [{route, tx}, ...]` on the **credentialed** listener only (contract
 §2.1a). Each item gets the checks and the reply of `submittransfer`, in order. Node checks run on a
-pool of their own, `--batch-checks` (default 8) at once across all batches, never the `--checks`
-slots; a batch item waits for a slot rather than answering `busy`. Calls hold at most `--batch-max`
-items (128) and `--batch-body-max` bytes (32 MiB); the client `yugen-submit-batch` splits by both
-and keeps several calls in flight.
+pool of their own, `--batch-checks` (default 4) at once across all batches, never the `--checks`
+slots; a batch item waits for a slot rather than answering `busy` at once, but its wait and node
+check together end at `--batch-check-timeout-s` (default 60 s, as the open route's
+`--wallet-check-timeout-s`), after which it answers `busy`. Items with the same `nf1` in one call
+get one node check: later ones answer as `submittransfer` does for a held transfer (`accepted`,
+`duplicate`), or the first one's refusal. A panicking item answers an error and the rest of the
+batch completes. At most `--batch-inflight` calls (default 4) run at once; one more is answered
+HTTP 503 `busy`. Calls hold at most `--batch-max` items (128) and `--batch-body-max` bytes
+(32 MiB); the client `yugen-submit-batch` splits by both and keeps several calls in flight.
 
 ## Options considered
 
@@ -29,18 +34,31 @@ and keeps several calls in flight.
 N × 3.5 MiB (one open-route body a transfer) at N = 128 would be 448 MiB a call. The cap is 32 MiB:
 about eleven leaves of 1.41 MB (2.82 MB of hex). Body, parsed JSON and decoded bytes are live at
 once (about 3×), so one call stays near 100 MB. The client splits by bytes; four calls in flight
-deliver about 44 leaves at once, and the pool (8 checks) sets the pace, not the transport. On the
+deliver about 44 leaves at once, and the pool (4 checks) sets the pace, not the transport. A call
+holds about four times its body while it runs, so `--batch-inflight` (4) bounds batch memory near
+4 × 128 MiB. On the
 credentialed listener a body over `RPC_BODY_MAX` is read up to the batch cap and then refused (413)
 unless the method is `submittransfers`; the listener is behind `--auth`, which is checked first.
 
 ## Trade-offs
 
 - A credential holder can occupy `--batch-checks` node checks at once; the node's own RPC work
-  queue is the next bound. The default 8 is a starting value, not measured against a real
-  node; tune it to the node's spare verifier threads.
+  queue is the next bound. `--batch-checks` must stay below the node's `-rpcthreads` minus 3
+  (the sidecar's polls, the open route's `--checks` and operator calls need the rest): the
+  deployments run `-rpcthreads 8`, hence the default 4. Raise `-rpcthreads` before raising it.
 - Items are admitted in the order their checks finish, not item order; only replies are ordered.
   Bundling order follows the core's fee and arrival rules, so this does not change selection.
-- A batch item's node check uses the credentialed path's 300 s deadline, not the open route's 60 s.
+- A batch item's slot wait and node check end at `--batch-check-timeout-s` (60 s), so a stuck
+  node frees the pool; an item past it answers `busy` and can be sent again.
+
+## With admit-first
+
+Under admit-first (a transfer admitted on its structural checks and verified afterwards), the
+batch pool becomes the background verify pool: each item is replied to at admission, and the
+`--batch-checks` slots, the item deadline and the panic and duplicate handling apply to the
+background node checks instead of the reply path. A transfer whose background check fails is
+withdrawn as a refused one is today. `--batch-checks` keeps the same `-rpcthreads` bound, and
+`--batch-inflight` still bounds the memory of calls being read and parsed.
 
 ## Measured (local, fake node)
 

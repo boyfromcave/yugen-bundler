@@ -123,10 +123,15 @@ answers), or `{"error": {code, message}}` where `submittransfer` would have answ
  {"nf1":"22…22","route":"deposit","accepted":false,"reason":"bad-proof"},
  {"error":{"code":-32602,"message":"empty tx"}}]
 ```
-Node checks (`yugen_checktransfer`) run `--batch-checks` at once (default 8), shared by every
-batch in flight and separate from the `--checks` slots of `submittransfer`: a batch never takes
-the open wallet route's slots, and a batch item waits for a slot instead of answering `busy`.
-Items are admitted as their checks finish; only the replies are ordered.
+Node checks (`yugen_checktransfer`) run `--batch-checks` at once (default 4; keep it below the
+node's `-rpcthreads` minus 3), shared by every batch in flight and separate from the `--checks`
+slots of `submittransfer`: a batch never takes the open wallet route's slots. A batch item waits
+for a slot, but its wait and node check together end at `--batch-check-timeout-s` (default 60):
+past it the item answers `busy`. Items with the same `nf1` in one call get one node check; later
+ones answer `accepted`, `duplicate` (or the first one's refusal). An item whose check fails
+internally answers `{"error": …}`; the others complete. At most `--batch-inflight` calls (default
+4) are in progress at once; one more is answered HTTP 503 `busy`. Items are admitted as their
+checks finish; only the replies are ordered.
 
 Body cap: `--batch-body-max`, default 33,554,432 bytes (32 MiB, about eleven 1.41 MB leaves in
 hex). A call holds its body, the parsed JSON and the decoded bytes at once, so the cap bounds one

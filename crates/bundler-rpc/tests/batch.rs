@@ -153,3 +153,55 @@ fn client_splits_and_reports_every_item() {
     assert!(lines[100].starts_with("summary: 100 items, 100 accepted, 0 refused, 0 errors, 5 calls (0 failed)"), "{}", lines[100]);
     hd.shutdown();
 }
+
+/// A bundler whose batch calls take 300 ms.
+struct SlowBatches(MockApi);
+impl BundlerApi for SlowBatches {
+    fn submit_transfer(&self, r: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
+        self.0.submit_transfer(r)
+    }
+    fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
+        std::thread::sleep(Duration::from_millis(300));
+        reqs.into_iter().map(|r| self.0.submit_transfer(r)).collect()
+    }
+    fn transfer_status(&self, n: &Hash32) -> Result<TransferStatus, ApiError> {
+        self.0.transfer_status(n)
+    }
+    fn bundle_template(&self, r: &TemplateRequest) -> Result<BundleTemplate, ApiError> {
+        self.0.bundle_template(r)
+    }
+    fn longpoll_id(&self) -> String {
+        self.0.longpoll_id()
+    }
+    fn wait_tasks(&self, id: &str, t: Duration) -> bool {
+        self.0.wait_tasks(id, t)
+    }
+    fn submit_work(&self, r: SubmitWork) -> Result<SubmitWorkReply, ApiError> {
+        self.0.submit_work(r)
+    }
+    fn bundle_inputs(&self, id: &str) -> Result<BundleInputs, ApiError> {
+        self.0.bundle_inputs(id)
+    }
+    fn candidate_bundle(&self) -> Result<Option<CandidateBundle>, ApiError> {
+        self.0.candidate_bundle()
+    }
+}
+
+#[test]
+fn concurrent_calls_are_capped() {
+    let hd = serve("127.0.0.1:0", Arc::new(SlowBatches(MockApi::new())), Config { batch_inflight: 2, ..creds() }).unwrap();
+    let a = hd.addr().to_string();
+    let hs: Vec<_> = (0..4u8)
+        .map(|k| {
+            let a = a.clone();
+            std::thread::spawn(move || call(&a, "submittransfers", json!([leaf(0x50 + k)]), Some(AUTH)).0)
+        })
+        .collect();
+    let mut st: Vec<u16> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    st.sort();
+    assert_eq!(st, vec![200, 200, 503, 503]);
+    // Freed once the calls are done; other methods are never counted.
+    let (st, _) = call(&a, "submittransfers", json!([leaf(0x60)]), Some(AUTH));
+    assert_eq!(st, 200);
+    hd.shutdown();
+}

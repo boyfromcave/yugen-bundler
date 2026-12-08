@@ -30,6 +30,8 @@ struct SlowNode {
     now: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
+    /// Transactions whose check panics.
+    panic_on: Arc<Mutex<HashSet<Vec<u8>>>>,
 }
 
 impl NodeRpc for SlowNode {
@@ -51,6 +53,9 @@ impl NodeRpc for SlowNode {
     }
     fn check_transfer(&self, tx: &[u8], _: &str) -> Result<[u8; 32], RpcError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.panic_on.lock().unwrap().contains(tx) {
+            panic!("simulated check panic");
+        }
         let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(n, Ordering::SeqCst);
         std::thread::sleep(self.delay);
@@ -59,6 +64,14 @@ impl NodeRpc for SlowNode {
             return Err(RpcError::Node(-26, "bad-proof: bad-yugen-proof-a".into()));
         }
         Ok([0; 32])
+    }
+    fn check_transfer_within(&self, tx: &[u8], route: &str, t: Duration) -> Result<[u8; 32], RpcError> {
+        if self.delay > t {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(t);
+            return Err(RpcError::Io("timed out".into()));
+        }
+        self.check_transfer(tx, route)
     }
 }
 
@@ -154,4 +167,61 @@ fn hundred_at_once_throughput() {
     // 13 rounds of 8 checks; one at a time would be 100 checks.
     assert!(took < Duration::from_millis(ms * 100 / 2), "{took:?}");
     eprintln!("100 transfers, node check {ms} ms, batch_checks 8: {:.2} s ({:.1}/s; one at a time {:.1} s)", took.as_secs_f64(), 100.0 / took.as_secs_f64(), ms as f64 * 100.0 / 1000.0);
+}
+
+#[test]
+fn item_deadline_answers_busy() {
+    // A node check of 400 ms against a 100 ms item deadline, one slot: the first item times out in
+    // its check, the others in their wait for the slot; none waits for ever.
+    let (wallet, api, mut fed, _) = setup(Duration::from_millis(400), 64);
+    fed.batch_checks = 1;
+    fed.batch_check_timeout = Duration::from_millis(100);
+    let reqs: Vec<_> = (0..4).map(|i| SubmitTransfer::Leaf { tx: Bytes(leaf(&wallet, 300 + i).1) }).collect();
+    let t = Instant::now();
+    let r = fed.submit_transfers(reqs);
+    assert!(t.elapsed() < Duration::from_millis(1000), "{:?}", t.elapsed());
+    for x in &r {
+        assert_eq!(x.as_ref().unwrap().reason, Some(TransferRefusal::Busy), "{x:?}");
+    }
+    assert_eq!(api.with(|c, _| c.mempool.entries.len()), 0);
+}
+
+#[test]
+fn a_panicking_item_answers_an_error_the_rest_complete() {
+    let (wallet, api, mut fed, node) = setup(Duration::from_millis(5), 64);
+    fed.batch_checks = 2;
+    let leaves: Vec<_> = (400..406).map(|s| leaf(&wallet, s)).collect();
+    node.panic_on.lock().unwrap().insert(leaves[2].1.clone());
+    let reqs: Vec<_> = leaves.iter().map(|(_, raw)| SubmitTransfer::Leaf { tx: Bytes(raw.clone()) }).collect();
+    let r = fed.submit_transfers(reqs);
+    assert!(r[2].is_err());
+    for i in [0, 1, 3, 4, 5] {
+        assert!(r[i].as_ref().unwrap().accepted, "item {i}");
+    }
+    assert_eq!(api.with(|c, _| c.mempool.entries.len()), 5);
+    // The pool still works: its slots were released and no lock stays poisoned.
+    let again = fed.submit_transfers(vec![SubmitTransfer::Leaf { tx: Bytes(leaf(&wallet, 410).1) }, SubmitTransfer::Leaf { tx: Bytes(leaf(&wallet, 411).1) }]);
+    assert!(again.iter().all(|x| x.as_ref().unwrap().accepted));
+}
+
+#[test]
+fn duplicates_in_one_batch_get_one_node_check() {
+    let (wallet, _, mut fed, node) = setup(Duration::from_millis(5), 64);
+    fed.batch_checks = 4;
+    let (nf_a, a) = leaf(&wallet, 500);
+    let (nf_b, b) = leaf(&wallet, 501);
+    node.refuse.lock().unwrap().insert(b.clone());
+    let item = |x: &Vec<u8>| SubmitTransfer::Leaf { tx: Bytes(x.clone()) };
+    let r = fed.submit_transfers(vec![item(&a), item(&b), item(&a), item(&b), item(&a)]);
+    assert_eq!(node.calls.load(Ordering::SeqCst), 2, "one check per nf1");
+    let first = r[0].as_ref().unwrap();
+    assert!(first.accepted && first.reason.is_none() && first.nf1.0 == nf_a);
+    for i in [2, 4] {
+        let d = r[i].as_ref().unwrap();
+        assert_eq!((d.accepted, d.reason, d.nf1.0), (true, Some(TransferRefusal::Duplicate), nf_a));
+    }
+    for i in [1, 3] {
+        let d = r[i].as_ref().unwrap();
+        assert_eq!((d.accepted, d.reason, d.nf1.0), (false, Some(TransferRefusal::BadProof), nf_b));
+    }
 }
