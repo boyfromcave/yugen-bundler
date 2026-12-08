@@ -318,7 +318,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
         let (status, txid) = self.with(|b, _| (b.status(&nf1.0), b.mempool.mined_txid.get(&nf1.0).copied()));
         Ok(match status {
             TransferStatus::Unknown => wire::TransferStatus::Unknown,
-            TransferStatus::Announced | TransferStatus::Pending => wire::TransferStatus::Pending,
+            TransferStatus::Announced | TransferStatus::Pending => wire::TransferStatus::Pending { verifying: false },
             TransferStatus::InCandidate => wire::TransferStatus::InBundleCandidate,
             // The txid the node reported for the block's transfer (the bundle's for a bundled one).
             TransferStatus::Mined { height } => wire::TransferStatus::Mined { height, txid: Hash32(txid.unwrap_or([0; 32])) },

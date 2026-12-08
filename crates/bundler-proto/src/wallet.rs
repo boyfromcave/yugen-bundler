@@ -81,6 +81,8 @@ pub enum DropReason {
     Reorg,
     /// `auth_mode` changed (spec §15.8): the wallet proofs are for the old mode.
     ModeChange,
+    /// Admitted first, then its wallet proofs failed the node's check (docs/admit-first.md).
+    BadProof,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +90,13 @@ pub enum DropReason {
 pub enum TransferStatus {
     /// Unknown to this node.
     Unknown,
-    /// Admitted, not yet in a proven node of the candidate bundle.
-    Pending,
+    /// Admitted, not yet in a proven node of the candidate bundle. `verifying`: admitted on the cheap
+    /// checks, its wallet proofs not yet verified (admit first, docs/admit-first.md); absent = false,
+    /// so `{"status":"pending"}` reads as before.
+    Pending {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        verifying: bool,
+    },
     /// Inside the current candidate root (TP-5 rule 1).
     InBundleCandidate,
     /// Applied in a block of the active chain.

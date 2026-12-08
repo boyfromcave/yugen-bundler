@@ -387,7 +387,7 @@ impl Guards {
         let snapshot: Vec<Hash32> = self.pending.lock().unwrap().get(&ip).map(|e| e.nfs.iter().map(|x| x.0).collect()).unwrap_or_default();
         let settled: Vec<Hash32> = snapshot
             .into_iter()
-            .filter(|nf1| !matches!(api.transfer_status(nf1), Ok(bundler_proto::TransferStatus::Pending | bundler_proto::TransferStatus::InBundleCandidate)))
+            .filter(|nf1| !matches!(api.transfer_status(nf1), Ok(bundler_proto::TransferStatus::Pending { .. } | bundler_proto::TransferStatus::InBundleCandidate)))
             .collect();
         let mut p = self.pending.lock().unwrap();
         let e = p.entry(ip).or_default();
@@ -808,7 +808,8 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
             }
         }
     }
-    let result = dispatch(api, cfg, method, params);
+    // The client key travels with the call (admit-first penalties are per client, docs/admit-first.md).
+    let result = bundler_proto::with_client(client, || dispatch(api, cfg, method, params));
     if method == "submittransfer" {
         if let (Ok(r), Some(ip)) = (&result, client) {
             // A new admission fills the reserved slot; a duplicate or a refusal releases it.

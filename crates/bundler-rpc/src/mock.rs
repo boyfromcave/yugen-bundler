@@ -78,7 +78,7 @@ impl BundlerApi for MockApi {
         };
         let mut s = self.state.lock().unwrap();
         let dup = s.transfers.contains_key(&nf1);
-        s.transfers.entry(nf1).or_insert(TransferStatus::Pending);
+        s.transfers.entry(nf1).or_insert(TransferStatus::Pending { verifying: false });
         Ok(SubmitTransferReply { nf1, route, accepted: true, reason: dup.then_some(TransferRefusal::Duplicate) })
     }
 

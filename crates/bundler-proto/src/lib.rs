@@ -74,3 +74,22 @@ pub trait BundlerApi: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests;
+
+thread_local! {
+    static CLIENT: std::cell::Cell<Option<std::net::IpAddr>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `ip` as the calling client (the RPC server's client key: the socket peer, or the
+/// trusted proxy's last `X-Forwarded-For` entry, an IPv6 address by its /64). [`BundlerApi`]
+/// implementations read it with [`current_client`] (admit-first penalties, docs/admit-first.md).
+pub fn with_client<R>(ip: Option<std::net::IpAddr>, f: impl FnOnce() -> R) -> R {
+    let old = CLIENT.with(|c| c.replace(ip));
+    let r = f();
+    CLIENT.with(|c| c.set(old));
+    r
+}
+
+/// The calling client set by [`with_client`] on this thread, if any.
+pub fn current_client() -> Option<std::net::IpAddr> {
+    CLIENT.with(|c| c.get())
+}
