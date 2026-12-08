@@ -1,6 +1,6 @@
 # The bundler contract
 
-Revision 4 (2026-11-24: optional `public` on a leaf child, §3.2). Revision 3 (spec 0.5.1; revision 3 adds the miner registration fields, notices, leaving and the C-28 rules as built, §3.2, §3.6 to §3.9). The calls between wallets, pools, miners, peers and a bundling node. Types:
+Revision 5 (2026-12-08: `submittransfers`, §2.1a). Revision 4 (2026-11-24: optional `public` on a leaf child, §3.2). Revision 3 (spec 0.5.1; revision 3 adds the miner registration fields, notices, leaving and the C-28 rules as built, §3.2, §3.6 to §3.9). The calls between wallets, pools, miners, peers and a bundling node. Types:
 `crates/bundler-proto` (the miner task protocol: `crates/yugen-task-proto`, specified in `docs/task-protocol.md`); server: `crates/bundler-rpc`; design: the transfer pipeline (TP-1 to TP-6, 2026-11-23); specification 0.5.1 (tag `spec-0.5.1`, `d25a89c`) §15.1 to §15.4, §13.3.3, §13.3.12, Appendix B.
 Revision 2 resolves every item revision 1 marked PENDING 0.5.1 (a payout record on every proof).
 
@@ -13,7 +13,8 @@ are **Adapted** from TP-1 to TP-3; every field layout below is **Original (the Y
 ## 1. Transport
 
 ### 1.1 Envelope
-JSON-RPC over HTTP POST, one request object per call (no batches: `-32600`). A request with
+JSON-RPC over HTTP POST, one request object per call (no JSON-RPC batch arrays: `-32600`; many
+transfers in one call is the method `submittransfers`, §2.1a). A request with
 `"jsonrpc": "2.0"` gets a JSON-RPC 2.0 reply (`jsonrpc`, `result` or `error`, `id`, HTTP 200). Any
 other request gets the node's 1.0 shape (`result`, `error`, `id`), HTTP 500 on error and 404 on an
 unknown method, as the node's RPC does, so a client written for the node works unchanged.
@@ -104,6 +105,43 @@ A transport error (node down, timeout) is `busy`, and so is a submission while `
 2) node checks are already running: the wallet may try another bundler or fall back (rule 5). A
 transfer already held answers `duplicate` without a node check.
 
+### 2.1a `submittransfers [{route, tx}, ...]`
+Many `submittransfer` items in one call, on the **credentialed listener only** (`--listen` with
+`--auth`). A listener without `--auth` and the open wallet listener (§2.3a) answer `-32601`.
+Parameters: the items positionally (`[{…}, {…}]`) or as one array (`[[{…}, {…}]]`); 1 to
+`--batch-max` items (default 128), else `-32602`.
+```json
+{"jsonrpc":"2.0","id":1,"method":"submittransfers","params":[
+  {"route":"leaf","tx":"<hex>"},{"route":"deposit","tx":"<hex>"},{"route":"leaf","tx":""}]}
+```
+The result is an array in item order. Each entry is what `submittransfer` answers for that item
+alone (`{nf1, route, accepted, reason}`, the same checks, the same refusal memory and duplicate
+answers), or `{"error": {code, message}}` where `submittransfer` would have answered an error
+(here: the empty `tx`, `-32602`). One bad item never fails the others.
+```json
+[{"nf1":"21…21","route":"leaf","accepted":true},
+ {"nf1":"22…22","route":"deposit","accepted":false,"reason":"bad-proof"},
+ {"error":{"code":-32602,"message":"empty tx"}}]
+```
+Node checks (`yugen_checktransfer`) run `--batch-checks` at once (default 4; keep it below the
+node's `-rpcthreads` minus 3), shared by every batch in flight and separate from the `--checks`
+slots of `submittransfer`: a batch never takes the open wallet route's slots. A batch item waits
+for a slot, but its wait and node check together end at `--batch-check-timeout-s` (default 60):
+past it the item answers `busy`. Items with the same `nf1` in one call get one node check; later
+ones answer `accepted`, `duplicate` (or the first one's refusal). An item whose check fails
+internally answers `{"error": …}`; the others complete. At most `--batch-inflight` calls (default
+4) are in progress at once; one more is answered HTTP 503 `busy`. Items are admitted as their
+checks finish; only the replies are ordered.
+
+Body cap: `--batch-body-max`, default 33,554,432 bytes (32 MiB, about eleven 1.41 MB leaves in
+hex). A call holds its body, the parsed JSON and the decoded bytes at once, so the cap bounds one
+call near 100 MB. Every other method keeps `RPC_BODY_MAX` (§1.3), refused with 413 once its method is
+known; a declared `Content-Length` over the batch cap is refused before the body is read. Clients
+split larger batches by bytes and send the calls together: `yugen-submit-batch` (crate
+`bundler-rpc`) takes a directory of `{route, tx}` JSON files, splits by `--batch` and
+`--body-max`, keeps `--parallel` calls in flight (default 4) and prints every item's reply and the
+call times. Decision record: `docs/batch-submit.md`.
+
 ### 2.2 `gettransferstatus "nf1"`
 ```json
 {"status":"pending"}
@@ -121,7 +159,7 @@ and a `dep_sighash`-signed deposit is not a valid one: both go only through `sub
 ### 2.3a The open wallet listener
 `yugen-bundlerd --wallet-listen` serves `submittransfer` and `gettransferstatus` only, with no
 credential, on its own port (the public proxy maps it to the path `/wallet`). Every other method
-is `-32601` there. A request refused by its per-client rate limit or pending-transfer cap is HTTP
+is `-32601` there, `submittransfers` included. A request refused by its per-client rate limit or pending-transfer cap is HTTP
 429 with error code `-43` (`BUSY`, message `rate-limited` or `too many pending transfers`): the
 wallet waits and retries, tries another bundler, or falls back (rule 5). A body over 3.5 MiB is
 HTTP 413, `-42`. Decision record: `docs/open-wallet-route.md`.

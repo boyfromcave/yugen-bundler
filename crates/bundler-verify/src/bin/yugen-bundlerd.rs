@@ -6,7 +6,8 @@
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60]] \
-//!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2]
+//!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
+//!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432]
 
 use bundler_core::api::CoreApi;
 use bundler_core::b2proc::{self, B2Config, B2Process};
@@ -90,8 +91,22 @@ fn main() {
     // yugen-bundler-first rules 2 and 3).
     let mut fed = NodeFed::new(api.clone(), Ycashd(client, activation));
     fed.max_checks = (num("checks", bundler_node::serve::CHECKS_AT_ONCE as u64) as usize).max(1);
+    // `submittransfers` batches (credentialed listener only, docs/batch-submit.md): their own
+    // node-check slots, `--batch-checks` at once, never the wallet route's `--checks`.
+    fed.batch_checks = (num("batch-checks", bundler_node::serve::BATCH_CHECKS_AT_ONCE as u64) as usize).max(1);
+    // Keep `--batch-checks` below the node's -rpcthreads minus 3 (docs/batch-submit.md).
+    fed.batch_check_timeout = Duration::from_secs(num("batch-check-timeout-s", bundler_node::serve::BATCH_CHECK_TIMEOUT.as_secs()));
     let fed = Arc::new(fed);
-    let rpc_cfg = bundler_rpc::Config { auth: o.get("auth").cloned(), ..Default::default() };
+    let rpc_cfg = bundler_rpc::Config {
+        auth: o.get("auth").cloned(),
+        batch_max: num("batch-max", bundler_rpc::BATCH_MAX as u64) as usize,
+        batch_body_max: num("batch-body-max", bundler_rpc::BATCH_BODY_MAX as u64) as usize,
+        batch_inflight: (num("batch-inflight", bundler_rpc::BATCH_INFLIGHT as u64) as usize).max(1),
+        ..Default::default()
+    };
+    if rpc_cfg.auth.is_none() {
+        eprintln!("submittransfers not served: --listen has no --auth");
+    }
     let _server = bundler_rpc::serve(&get("listen", "127.0.0.1:18240"), fed.clone(), rpc_cfg).unwrap_or_else(|e| die(&e.to_string()));
     // The open wallet listener (decision record docs/open-wallet-route.md): `submittransfer` and
     // `gettransferstatus` only, no credential, rate- and pending-limited per client; it shares the

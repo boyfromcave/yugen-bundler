@@ -206,8 +206,10 @@ fn body_limit_and_auth() {
     assert_eq!(post(&a, small.as_bytes(), None, None).0, 401);
     assert_eq!(post(&a, small.as_bytes(), None, Some("u:wrong")).0, 401);
     assert_eq!(post(&a, small.as_bytes(), None, Some("u:p")).0, 200);
-    // Declared over the limit: refused before the body is read.
-    let (st, v) = post(&a, b"", Some(10_000_000), Some("u:p"));
+    // Declared over the limit: refused before the body is read. On a credentialed listener the
+    // read limit is the `submittransfers` cap (`batch_body_max`); a smaller body over `body_max`
+    // is refused once its method is known (tests/batch.rs).
+    let (st, v) = post(&a, b"", Some(40_000_000), Some("u:p"));
     assert_eq!((st, v["error"]["code"].clone()), (413, json!(codes::TOO_LARGE)));
     // Sent over the limit.
     let big = json!({"jsonrpc":"2.0","id":1,"method":"gettransferstatus","params":["00".repeat(3000)]}).to_string();
