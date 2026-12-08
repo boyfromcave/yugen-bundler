@@ -9,7 +9,7 @@ use bundler_proto::{Route, TransferRefusal};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use bundler_proto::{codes, ApiError, BundleInputs, BundleNotices, BundleTemplate, BundlerApi, Bytes, CandidateBundle, Hash32, SubmitTransfer, SubmitTransferReply, SubmitWork, SubmitWorkReply, TemplateRequest, TransferStatus};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yugen_ref::bundle::DepositInput;
 use yugen_ref::statement::Public;
@@ -49,6 +49,11 @@ pub const FROM_WALLET: Source = Source(2);
 /// answered `busy` instead of stalling the RPC server or the sidecar loop.
 pub const CHECKS_AT_ONCE: usize = 2;
 
+/// Node checks of `submittransfers` batches (credentialed listener) run at once at most, by
+/// default, across every batch in flight: a pool of its own, apart from [`CHECKS_AT_ONCE`], so a
+/// batch never takes the open wallet route's slots (decision record docs/batch-submit.md).
+pub const BATCH_CHECKS_AT_ONCE: usize = 8;
+
 /// The contract API in node mode (decision record yugen-bundler-first rules 2 and 3):
 /// `submittransfer` routes `leaf` and `deposit` are checked by the node (`yugen_checktransfer`:
 /// both wallet proofs, and a deposit's inputs under §15.5) and then admitted to the core; route
@@ -58,6 +63,9 @@ pub struct NodeFed<V, N> {
     pub node: N,
     pub max_checks: usize,
     checks: AtomicUsize,
+    /// Node checks of batches at once at most (`--batch-checks`); a batch item waits for one.
+    pub batch_checks: usize,
+    batch: (Mutex<usize>, Condvar),
     /// Transactions the node refused for good (bad proof, malformed), by their `nf_1` and the
     /// digest of their bytes: the same transaction again is answered from here, without a node
     /// check (open wallet route, decision record docs/open-wallet-route.md). Keyed by both, so a
@@ -75,7 +83,7 @@ pub const REFUSED_TTL: Duration = Duration::from_secs(600);
 
 impl<V, N> NodeFed<V, N> {
     pub fn new(api: Arc<CoreApi<V>>, node: N) -> Self {
-        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), refused: Mutex::default() }
+        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch: Default::default(), refused: Mutex::default() }
     }
 
     fn known_refusal(&self, key: &Key) -> Option<TransferRefusal> {
@@ -141,9 +149,21 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// A batch node-check slot; released (and a waiting item woken) on drop.
+struct BatchSlot<'a>(&'a (Mutex<usize>, Condvar));
+impl Drop for BatchSlot<'_> {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap() -= 1;
+        self.0 .1.notify_one();
+    }
+}
+
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> BundlerApi for NodeFed<V, N> {
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
         self.submit_with(req, None)
+    }
+    fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
+        self.submit_batch(reqs)
     }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         self.api.transfer_status(nf1)
@@ -188,6 +208,10 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
         self.0.submit_with(req, Some(self.1))
     }
+    /// Never on the open wallet route (its listener does not serve the method either).
+    fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
+        reqs.iter().map(|_| Err(ApiError::new(codes::METHOD_NOT_FOUND, "submittransfers: credentialed listener only"))).collect()
+    }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         self.0.transfer_status(nf1)
     }
@@ -223,6 +247,40 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> NodeFed<V, N> {
     /// `submittransfer`, the node check cut off at `timeout` when given.
     pub fn submit_with(&self, req: SubmitTransfer, timeout: Option<Duration>) -> Result<SubmitTransferReply, ApiError> {
+        self.submit_inner(req, timeout, false)
+    }
+
+    /// `submittransfers`: every item checked and admitted as `submittransfer` would, the node
+    /// checks `batch_checks` at once (shared by every batch in flight, never the `--checks`
+    /// slots); a batch item waits for a slot instead of answering `busy`. Replies in item order.
+    pub fn submit_batch(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
+        let n = reqs.len();
+        let workers = self.batch_checks.max(1).min(n);
+        let queue = Mutex::new(reqs.into_iter().enumerate());
+        let out: Mutex<Vec<Option<Result<SubmitTransferReply, ApiError>>>> = Mutex::new((0..n).map(|_| None).collect());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let Some((i, req)) = queue.lock().unwrap().next() else { break };
+                    let r = self.submit_inner(req, None, true);
+                    out.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        out.into_inner().unwrap().into_iter().map(|r| r.unwrap_or_else(|| Err(ApiError::new(codes::INTERNAL, "not run")))).collect()
+    }
+
+    fn batch_slot(&self) -> BatchSlot<'_> {
+        let (m, cv) = &self.batch;
+        let mut used = m.lock().unwrap();
+        while *used >= self.batch_checks.max(1) {
+            used = cv.wait(used).unwrap();
+        }
+        *used += 1;
+        BatchSlot(&self.batch)
+    }
+
+    fn submit_inner(&self, req: SubmitTransfer, timeout: Option<Duration>, batch: bool) -> Result<SubmitTransferReply, ApiError> {
         let (raw, route, name) = match req {
             SubmitTransfer::Leaf { tx } => (tx.0, Route::Leaf, "leaf"),
             SubmitTransfer::Deposit { tx } => (tx.0, Route::Deposit, "deposit"),
@@ -247,16 +305,21 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         if let Some(why) = self.known_refusal(&key) {
             return reply(nf1, false, Some(why));
         }
-        if self.checks.fetch_add(1, Ordering::SeqCst) >= self.max_checks {
-            self.checks.fetch_sub(1, Ordering::SeqCst);
-            return reply(nf1, false, Some(TransferRefusal::Busy));
+        let (mut slot, mut bslot) = (None, None);
+        if batch {
+            bslot = Some(self.batch_slot());
+        } else {
+            if self.checks.fetch_add(1, Ordering::SeqCst) >= self.max_checks {
+                self.checks.fetch_sub(1, Ordering::SeqCst);
+                return reply(nf1, false, Some(TransferRefusal::Busy));
+            }
+            slot = Some(Slot(&self.checks));
         }
-        let slot = Slot(&self.checks);
         let checked = match timeout {
             Some(t) => self.node.check_transfer_within(&raw, name, t),
             None => self.node.check_transfer(&raw, name),
         };
-        drop(slot);
+        drop((slot, bslot));
         match checked {
             Ok(_) => {}
             Err(RpcError::Node(code, m)) => {

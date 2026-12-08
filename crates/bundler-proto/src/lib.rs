@@ -36,6 +36,12 @@ impl ApiError {
 /// long, except [`BundlerApi::wait_tasks`], which the server calls on its own thread.
 pub trait BundlerApi: Send + Sync + 'static {
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError>;
+    /// `submittransfers` (contract §2.1a, credentialed listener only): one result per item, in
+    /// the items' order, each what `submit_transfer` answers for that item alone. The default runs
+    /// them one after another; a node-fed bundler runs the node checks in parallel.
+    fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
+        reqs.into_iter().map(|r| self.submit_transfer(r)).collect()
+    }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError>;
     /// Lease up to `max_tasks` ready tasks to `payout`, written for it.
     fn bundle_template(&self, req: &TemplateRequest) -> Result<BundleTemplate, ApiError>;

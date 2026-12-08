@@ -25,6 +25,16 @@ pub const WALLET_BODY_MAX: usize = 3_670_016;
 /// The methods the open wallet listener serves; every other method is `-32601` there.
 pub const WALLET_METHODS: [&str; 2] = ["submittransfer", "gettransferstatus"];
 
+/// `submittransfers` items a call at most, by default (`--batch-max`).
+pub const BATCH_MAX: usize = 128;
+
+/// The request-body cap of a `submittransfers` call, by default (`--batch-body-max`): 32 MiB, about
+/// eleven leaves of 1.41 MB (2.82 MB of hex each). A call holds its body, the parsed JSON and the
+/// decoded bytes at once (about three times the body), so the cap bounds one call's memory near
+/// 100 MB; a client splits a larger batch by bytes (decision record docs/batch-submit.md). Every
+/// other method keeps `body_max`.
+pub const BATCH_BODY_MAX: usize = 32 << 20;
+
 /// A per-client token bucket: `burst` tokens, refilled at `per_sec`. Every request costs one token
 /// before its body is read; `submittransfer` costs `submit_cost` in all.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +86,11 @@ pub struct Config {
     /// it: a client that sends its headers and then nothing is dropped and its slot freed. `None`:
     /// `tiny_http`, which sets no socket timeouts.
     pub read_timeout: Option<Duration>,
+    /// `submittransfers` items a call at most; 0: the method is not served. Served only with
+    /// `auth` set (the credentialed listener), never on the open wallet listener.
+    pub batch_max: usize,
+    /// The body cap of a `submittransfers` call (other methods keep `body_max`).
+    pub batch_body_max: usize,
 }
 
 impl Config {
@@ -94,6 +109,8 @@ impl Config {
             per_client_inflight: 2,
             body_deadline: Some(Duration::from_secs(30)),
             read_timeout: Some(Duration::from_secs(10)),
+            batch_max: 0,
+            batch_body_max: 0,
         }
     }
 }
@@ -395,6 +412,8 @@ impl Default for Config {
             per_client_inflight: 0,
             body_deadline: None,
             read_timeout: None,
+            batch_max: BATCH_MAX,
+            batch_body_max: BATCH_BODY_MAX,
         }
     }
 }
@@ -706,12 +725,15 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
             return req.respond(401, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "unauthorized"))));
         }
     }
-    if req.body_len().is_some_and(|n| n > cfg.body_max) {
+    // A credentialed listener reads up to the batch cap; a body over `body_max` must then be a
+    // `submittransfers` call (checked once the method is known).
+    let read_max = if batch_served(cfg) { cfg.body_max.max(cfg.batch_body_max) } else { cfg.body_max };
+    if req.body_len().is_some_and(|n| n > read_max) {
         return req.respond(413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
     }
     let mut body = Vec::new();
     let started = Instant::now();
-    let mut reader = req.reader().take(cfg.body_max as u64 + 1);
+    let mut reader = req.reader().take(read_max as u64 + 1);
     let mut chunk = [0u8; 16 * 1024];
     loop {
         if cfg.body_deadline.is_some_and(|d| started.elapsed() > d) {
@@ -724,7 +746,7 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
             Err(_) => return req.respond(400, envelope(true, Value::Null, Err(ApiError::new(codes::PARSE, "read error")))),
         }
     }
-    if body.len() > cfg.body_max {
+    if body.len() > read_max {
         return req.respond(413, envelope(true, Value::Null, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
     }
     let msg: Value = match serde_json::from_slice(&body) {
@@ -741,6 +763,9 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
     if cfg.methods.as_ref().is_some_and(|m| !m.iter().any(|x| x == method)) {
         let e = ApiError::new(codes::METHOD_NOT_FOUND, format!("unknown method {method}"));
         return req.respond(if v2 { 200 } else { 404 }, envelope(v2, id, Err(e)));
+    }
+    if body.len() > cfg.body_max && method != "submittransfers" {
+        return req.respond(413, envelope(v2, id, Err(ApiError::new(codes::TOO_LARGE, "body too large"))));
     }
     let mut submit_slot = None;
     let mut reserved = None;
@@ -859,6 +884,34 @@ pub fn dispatch(api: &dyn BundlerApi, cfg: &Config, method: &str, params: Value)
             check_transfer(&req)?;
             to_value(api.submit_transfer(req)?)
         }
+        "submittransfers" => {
+            if !batch_served(cfg) {
+                return Err(ApiError::new(codes::METHOD_NOT_FOUND, "submittransfers: served only on the credentialed listener (--auth)"));
+            }
+            let items = match params {
+                Value::Array(a) if a.len() == 1 && a[0].is_array() => a.into_iter().next().unwrap(),
+                p => p,
+            };
+            let Value::Array(items) = items else { return Err(bad("expected [{route, tx}, ...]")) };
+            if items.is_empty() || items.len() > cfg.batch_max {
+                return Err(bad(format!("submittransfers: 1 to {} items", cfg.batch_max)));
+            }
+            // Each item is parsed and checked alone; a bad item is its own error, not the batch's.
+            let parsed: Vec<Result<SubmitTransfer, ApiError>> = items
+                .into_iter()
+                .map(|v| from::<SubmitTransfer>(v, "submittransfers item").and_then(|r| check_transfer(&r).map(|_| r)))
+                .collect();
+            let good: Vec<SubmitTransfer> = parsed.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+            let mut replies = api.submit_transfers(good).into_iter();
+            let out: Vec<Value> = parsed
+                .into_iter()
+                .map(|p| match p.and_then(|_| replies.next().unwrap_or_else(|| Err(ApiError::new(codes::INTERNAL, "missing reply")))) {
+                    Ok(r) => to_value(r).unwrap_or(Value::Null),
+                    Err(e) => json!({"error": {"code": e.code, "message": e.message}}),
+                })
+                .collect();
+            Ok(Value::Array(out))
+        }
         "gettransferstatus" => {
             let s = string_arg(params, "nf1")?;
             let nf1 = Hash32::parse(&s).ok_or_else(|| bad("nf1: expected 32 bytes of hex"))?;
@@ -919,6 +972,11 @@ pub fn dispatch(api: &dyn BundlerApi, cfg: &Config, method: &str, params: Value)
         }
         _ => Err(ApiError::new(codes::METHOD_NOT_FOUND, format!("unknown method {method}"))),
     }
+}
+
+/// `submittransfers` is served: a credentialed listener with batches enabled.
+fn batch_served(cfg: &Config) -> bool {
+    cfg.auth.is_some() && cfg.batch_max > 0 && cfg.methods.as_ref().is_none_or(|m| m.iter().any(|x| x == "submittransfers"))
 }
 
 fn check_transfer(req: &SubmitTransfer) -> Result<(), ApiError> {
