@@ -172,6 +172,9 @@ pub struct Lease {
     pub timed_out: bool,
     /// The miner's slot is free again (proof returned, cancelled, or the miner said so).
     pub released: bool,
+    /// Decision C-33: the copy's proof is with the verifier. Holds the deadline the copy had before
+    /// its deadline was extended by `Config::verify_hold_ms`, restored if the proof never queued.
+    pub verifying: Option<Ms>,
 }
 
 #[derive(Clone, Debug)]
