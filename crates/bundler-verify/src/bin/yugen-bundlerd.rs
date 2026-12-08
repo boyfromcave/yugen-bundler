@@ -7,7 +7,8 @@
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60]] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
-//!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432]
+//!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
+//!         [--admit-first [--proof-checks 2] [--verify-queue-max 4096] [--bad-proof-probation 4] [--bad-proof-ban 16] [--bad-proof-window-s 600]]
 
 use bundler_core::api::CoreApi;
 use bundler_core::b2proc::{self, B2Config, B2Process};
@@ -96,7 +97,25 @@ fn main() {
     fed.batch_checks = (num("batch-checks", bundler_node::serve::BATCH_CHECKS_AT_ONCE as u64) as usize).max(1);
     // Keep `--batch-checks` below the node's -rpcthreads minus 3 (docs/batch-submit.md).
     fed.batch_check_timeout = Duration::from_secs(num("batch-check-timeout-s", bundler_node::serve::BATCH_CHECK_TIMEOUT.as_secs()));
+    // Admit first, verify behind (docs/admit-first.md): the credentialed listener answers after the
+    // node's cheap checks and verifies the wallet proofs in the background before a transfer may be
+    // bundled. Needs --auth; the open wallet listener keeps the synchronous check.
+    if o.contains_key("admit-first") {
+        if o.get("auth").is_none() {
+            die("--admit-first needs --auth (the credentialed listener)");
+        }
+        let d = bundler_node::serve::AdmitFirst::default();
+        fed.admit_first = Some(bundler_node::serve::AdmitFirst {
+            proof_checks: (num("proof-checks", d.proof_checks as u64) as usize).max(1),
+            queue_max: num("verify-queue-max", d.queue_max as u64) as usize,
+            probation: num("bad-proof-probation", d.probation as u64) as usize,
+            ban: num("bad-proof-ban", d.ban as u64) as usize,
+            window: Duration::from_secs(num("bad-proof-window-s", d.window.as_secs())),
+            ..d
+        });
+    }
     let fed = Arc::new(fed);
+    fed.start_verifiers();
     let rpc_cfg = bundler_rpc::Config {
         auth: o.get("auth").cloned(),
         batch_max: num("batch-max", bundler_rpc::BATCH_MAX as u64) as usize,

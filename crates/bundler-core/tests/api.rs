@@ -32,7 +32,7 @@ fn a_pull_miner_proves_a_tree_through_the_trait() {
         let r = api.submit_transfer(req.clone()).unwrap();
         assert!(r.accepted && r.reason.is_none() && r.nf1 == Hash32(t.nf[0]));
         assert_eq!(api.submit_transfer(req).unwrap().reason, Some(wire::TransferRefusal::Duplicate));
-        assert_eq!(api.transfer_status(&r.nf1).unwrap(), wire::TransferStatus::Pending);
+        assert_eq!(api.transfer_status(&r.nf1).unwrap(), wire::TransferStatus::Pending { verifying: false });
     }
     let mut bad = subs[0].proofs.a.clone();
     bad[3] ^= 1;

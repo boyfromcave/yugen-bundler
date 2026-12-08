@@ -142,7 +142,7 @@ fn messages() -> Value {
     replies.extend(tr.iter().map(|r| j(&SubmitTransferReply { nf1: h(0x21), route: Route::Leaf, accepted: false, reason: Some(*r) })));
     m.insert("submit_transfer_replies".into(), Value::Array(replies));
     let drops = [DropReason::Expired, DropReason::ConflictMined, DropReason::Evicted, DropReason::Reorg, DropReason::ModeChange];
-    let mut st = vec![j(&TransferStatus::Unknown), j(&TransferStatus::Pending), j(&TransferStatus::InBundleCandidate), j(&TransferStatus::Mined { height: 77, txid: h(5) })];
+    let mut st = vec![j(&TransferStatus::Unknown), j(&TransferStatus::Pending { verifying: false }), j(&TransferStatus::InBundleCandidate), j(&TransferStatus::Mined { height: 77, txid: h(5) })];
     st.extend(drops.iter().map(|d| j(&TransferStatus::Dropped { reason: *d })));
     m.insert("transfer_status".into(), Value::Array(st));
     // Template field.

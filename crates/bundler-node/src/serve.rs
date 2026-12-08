@@ -1,13 +1,13 @@
 //! The miner-facing service of the sidecar and its wallet-proof policy (decision C-32).
 
-use crate::node::NodeRpc;
+use crate::node::{Checks, NodeRpc};
 use crate::rpc::RpcError;
 use crate::tx::{self, TxError};
 use bundler_core::api::{admit_reason, CoreApi};
 use bundler_core::{DepositCheck, ProofVerifier, Source, System, TaskKind, B32};
 use bundler_proto::{Route, TransferRefusal};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use bundler_proto::{codes, ApiError, BundleInputs, BundleNotices, BundleTemplate, BundlerApi, Bytes, CandidateBundle, Hash32, SubmitTransfer, SubmitTransferReply, SubmitWork, SubmitWorkReply, TemplateRequest, TransferStatus};
+use bundler_proto::{codes, ApiError, DropReason as WireDrop, BundleInputs, BundleNotices, BundleTemplate, BundlerApi, Bytes, CandidateBundle, Hash32, SubmitTransfer, SubmitTransferReply, SubmitWork, SubmitWorkReply, TemplateRequest, TransferStatus};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -80,6 +80,90 @@ pub struct NodeFed<V, N> {
     /// bad transaction carrying someone else's `nf_1` never blocks that one's good transaction.
     /// Least recently refused out first.
     refused: Mutex<(HashMap<Key, (TransferRefusal, Instant)>, VecDeque<Key>)>,
+    /// Admit first, verify behind (docs/admit-first.md), on the credentialed listener only; `None`:
+    /// every submission waits for the node's full check, as before.
+    pub admit_first: Option<AdmitFirst>,
+    /// The credential name the credentialed listener's submissions are charged to.
+    pub credential: String,
+    af: (Mutex<AfState>, Condvar),
+}
+
+/// Admit-first settings (docs/admit-first.md).
+#[derive(Clone, Debug)]
+pub struct AdmitFirst {
+    /// Background proof checks at once (`yugen_checktransfer "proofs"`), `--proof-checks`.
+    pub proof_checks: usize,
+    /// Transfers admitted and not yet verified, at most (`--verify-queue-max`); a full set is `busy`.
+    pub queue_max: usize,
+    /// Copies with different bytes under one `nf_1` verifying at once, at most (a bad copy cannot
+    /// squat on someone's `nf_1`; the first copy that verifies wins).
+    pub copies_per_nf: usize,
+    /// Bad-proof verdicts within `window` that put a credential on probation (full synchronous checks).
+    pub probation: usize,
+    /// Bad-proof verdicts within `window` that ban a credential (`busy`) until they age out.
+    pub ban: usize,
+    pub window: Duration,
+    /// A transfer the node keeps answering `busy` for (or cannot be reached about) this long is dropped
+    /// (`expired`): never a verdict on its proofs.
+    pub give_up: Duration,
+    /// Wait before asking again after `busy`.
+    pub retry: Duration,
+}
+
+impl Default for AdmitFirst {
+    fn default() -> Self {
+        Self { proof_checks: 2, queue_max: 4096, copies_per_nf: 4, probation: 4, ban: 16, window: Duration::from_secs(600), give_up: Duration::from_secs(600), retry: Duration::from_millis(200) }
+    }
+}
+
+/// A credential's standing (docs/admit-first.md, "Free bad proofs").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Good,
+    /// Admit-first withdrawn: full synchronous checks.
+    Probation,
+    /// Refused (`busy`).
+    Banned,
+}
+
+struct Verifying {
+    leaf: tx::LeafTx,
+    raw: Vec<u8>,
+    route: &'static str,
+    cred: String,
+    since: Instant,
+    next_try: Instant,
+}
+
+/// Dropped verdicts remembered for `gettransferstatus`, at most.
+pub const AF_DROPPED_MAX: usize = 65536;
+
+#[derive(Default)]
+struct AfState {
+    items: HashMap<Key, Verifying>,
+    queue: VecDeque<Key>,
+    dropped: HashMap<B32, WireDrop>,
+    dropped_order: VecDeque<B32>,
+    strikes: HashMap<String, VecDeque<Instant>>,
+}
+
+impl AfState {
+    fn copies(&self, nf1: &B32) -> usize {
+        self.items.keys().filter(|k| &k.0 == nf1).count()
+    }
+    fn record_drop(&mut self, nf1: B32, why: WireDrop) {
+        while self.dropped.len() >= AF_DROPPED_MAX {
+            match self.dropped_order.pop_front() {
+                Some(old) => {
+                    self.dropped.remove(&old);
+                }
+                None => break,
+            }
+        }
+        if self.dropped.insert(nf1, why).is_none() {
+            self.dropped_order.push_back(nf1);
+        }
+    }
 }
 
 /// A refusal memo key: `nf_1` and the SHAKE256 digest of the transaction bytes and route.
@@ -91,7 +175,7 @@ pub const REFUSED_TTL: Duration = Duration::from_secs(600);
 
 impl<V, N> NodeFed<V, N> {
     pub fn new(api: Arc<CoreApi<V>>, node: N) -> Self {
-        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch_check_timeout: BATCH_CHECK_TIMEOUT, batch: Default::default(), refused: Mutex::default() }
+        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch_check_timeout: BATCH_CHECK_TIMEOUT, batch: Default::default(), refused: Mutex::default(), admit_first: None, credential: "auth".into(), af: Default::default() }
     }
 
     fn known_refusal(&self, key: &Key) -> Option<TransferRefusal> {
@@ -168,13 +252,24 @@ impl Drop for BatchSlot<'_> {
 
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> BundlerApi for NodeFed<V, N> {
     fn submit_transfer(&self, req: SubmitTransfer) -> Result<SubmitTransferReply, ApiError> {
-        self.submit_with(req, None)
+        // The credentialed listener: admit first when configured (docs/admit-first.md).
+        self.submit_inner(req, None, false, Some(&self.credential))
     }
     fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
         self.submit_batch(reqs)
     }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
-        self.api.transfer_status(nf1)
+        let core = self.api.transfer_status(nf1)?;
+        if matches!(core, TransferStatus::Unknown | TransferStatus::Dropped { .. }) {
+            let af = self.af.0.lock().unwrap();
+            if af.copies(&nf1.0) > 0 {
+                return Ok(TransferStatus::Pending { verifying: true });
+            }
+            if let (TransferStatus::Unknown, Some(why)) = (&core, af.dropped.get(&nf1.0)) {
+                return Ok(TransferStatus::Dropped { reason: *why });
+            }
+        }
+        Ok(core)
     }
     fn bundle_template(&self, r: &TemplateRequest) -> Result<BundleTemplate, ApiError> {
         self.api.bundle_template(r)
@@ -255,7 +350,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
 impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> NodeFed<V, N> {
     /// `submittransfer`, the node check cut off at `timeout` when given.
     pub fn submit_with(&self, req: SubmitTransfer, timeout: Option<Duration>) -> Result<SubmitTransferReply, ApiError> {
-        self.submit_inner(req, timeout, false)
+        self.submit_inner(req, timeout, false, None)
     }
 
     /// `submittransfers`: every item checked and admitted as `submittransfer` would, the node
@@ -287,7 +382,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                 s.spawn(|| loop {
                     let Some((i, req)) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
                     // A panicking item answers an error; the rest of the batch completes.
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.submit_inner(req, Some(self.batch_check_timeout), true)))
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.submit_inner(req, Some(self.batch_check_timeout), true, Some(&self.credential))))
                         .unwrap_or_else(|_| Err(ApiError::new(codes::INTERNAL, "item check failed")));
                     out.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
                 });
@@ -326,7 +421,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         Some(BatchSlot(&self.batch))
     }
 
-    fn submit_inner(&self, req: SubmitTransfer, timeout: Option<Duration>, batch: bool) -> Result<SubmitTransferReply, ApiError> {
+    /// `cred`: the credential a credentialed-listener submission is charged to; `None` on the open
+    /// wallet route, which never admits first.
+    fn submit_inner(&self, req: SubmitTransfer, timeout: Option<Duration>, batch: bool, cred: Option<&str>) -> Result<SubmitTransferReply, ApiError> {
         let (raw, route, name) = match req {
             SubmitTransfer::Leaf { tx } => (tx.0, Route::Leaf, "leaf"),
             SubmitTransfer::Deposit { tx } => (tx.0, Route::Deposit, "deposit"),
@@ -351,6 +448,24 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         if let Some(why) = self.known_refusal(&key) {
             return reply(nf1, false, Some(why));
         }
+        // Admit first (docs/admit-first.md): a credential in good standing, and room in the verifying set.
+        let mut first = None;
+        if let (Some(af), Some(c)) = (&self.admit_first, cred) {
+            match self.standing(c) {
+                Standing::Banned => return reply(nf1, false, Some(TransferRefusal::Busy)),
+                Standing::Probation => {}
+                Standing::Good => {
+                    let st = self.af.0.lock().unwrap();
+                    if st.items.contains_key(&key) {
+                        return reply(nf1, true, Some(TransferRefusal::Duplicate));
+                    }
+                    if st.items.len() >= af.queue_max || st.copies(&nf1) >= af.copies_per_nf {
+                        return reply(nf1, false, Some(TransferRefusal::Busy));
+                    }
+                    first = Some(c);
+                }
+            }
+        }
         let (mut slot, mut bslot) = (None, None);
         let started = Instant::now();
         if batch {
@@ -365,19 +480,43 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             }
             slot = Some(Slot(&self.checks));
         }
-        let checked = match timeout {
-            Some(t) => match t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) {
+        let mut verify_behind = false;
+        let checked = match (first, timeout) {
+            (Some(_), _) => self.node.check_transfer_mode(&raw, name, Checks::Cheap).map(|(n, proofs_done)| {
+                // An older node ran every check (it ignores "checks"): nothing left to verify.
+                verify_behind = !proofs_done;
+                n
+            }),
+            (None, Some(t)) => match t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) {
                 Some(left) => self.node.check_transfer_within(&raw, name, left),
                 None => Err(RpcError::Io("deadline".into())),
             },
-            None => self.node.check_transfer(&raw, name),
+            (None, None) => self.node.check_transfer(&raw, name),
         };
         drop((slot, bslot));
         match checked {
+            Ok(_) if verify_behind => {
+                let mut st = self.af.0.lock().unwrap();
+                if st.items.contains_key(&key) {
+                    return reply(nf1, true, Some(TransferRefusal::Duplicate));
+                }
+                let now = Instant::now();
+                let route_name = if route == Route::Leaf { "leaf" } else { "deposit" };
+                st.items.insert(key, Verifying { leaf, raw, route: route_name, cred: first.unwrap_or_default().to_string(), since: now, next_try: now });
+                st.queue.push_back(key);
+                st.dropped.remove(&nf1);
+                drop(st);
+                self.af.1.notify_one();
+                return reply(nf1, true, None);
+            }
             Ok(_) => {}
             Err(RpcError::Node(code, m)) => {
                 let why = refusal_of(code, &m);
                 self.remember_refusal(key, why);
+                // A credential on probation keeps counting toward its ban (docs/admit-first.md).
+                if let (Some(_), Some(c), TransferRefusal::BadProof) = (&self.admit_first, cred, why) {
+                    self.af.0.lock().unwrap().strikes.entry(c.to_string()).or_default().push_back(Instant::now());
+                }
                 return reply(nf1, false, Some(why));
             }
             Err(_) => return reply(nf1, false, Some(TransferRefusal::Busy)),
@@ -405,5 +544,131 @@ fn nf1_of(r: &SubmitTransfer) -> Option<B32> {
         SubmitTransfer::Leaf { tx } => tx::parse(&tx.0).ok().map(|l| l.transfer.nf[0]),
         SubmitTransfer::Deposit { tx } => tx::parse_deposit(&tx.0).ok().map(|l| l.transfer.nf[0]),
         SubmitTransfer::Bundle { .. } => None,
+    }
+}
+
+impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync + 'static> NodeFed<V, N> {
+    /// The credential's standing from its bad-proof verdicts within the window.
+    pub fn standing(&self, cred: &str) -> Standing {
+        let Some(af) = &self.admit_first else { return Standing::Good };
+        let mut st = self.af.0.lock().unwrap();
+        let Some(q) = st.strikes.get_mut(cred) else { return Standing::Good };
+        while q.front().is_some_and(|t| t.elapsed() >= af.window) {
+            q.pop_front();
+        }
+        if q.len() >= af.ban {
+            Standing::Banned
+        } else if q.len() >= af.probation {
+            Standing::Probation
+        } else {
+            Standing::Good
+        }
+    }
+
+    /// Transfers admitted and not yet verified.
+    pub fn verifying(&self) -> usize {
+        self.af.0.lock().unwrap().items.len()
+    }
+
+    /// Starts the background proof checks (`proof_checks` threads; docs/admit-first.md). Each takes the
+    /// oldest due transfer, asks the node for its proofs, and hands it to the core only if they pass.
+    pub fn start_verifiers(self: &Arc<Self>) {
+        let n = self.admit_first.as_ref().map_or(0, |a| a.proof_checks.max(1));
+        for _ in 0..n {
+            let me = self.clone();
+            std::thread::spawn(move || me.verify_loop());
+        }
+    }
+
+    fn verify_loop(&self) {
+        loop {
+            let (key, raw, route) = {
+                let (m, cv) = &self.af;
+                let mut st = m.lock().unwrap();
+                loop {
+                    let now = Instant::now();
+                    let due = st.queue.iter().position(|k| st.items.get(k).is_some_and(|v| v.next_try <= now));
+                    if let Some(i) = due {
+                        let k = st.queue.remove(i).unwrap();
+                        let v = &st.items[&k];
+                        break (k, v.raw.clone(), v.route);
+                    }
+                    // Items dropped meanwhile leave stale keys: forget them.
+                    let items = std::mem::take(&mut st.items);
+                    st.queue.retain(|k| items.contains_key(k));
+                    st.items = items;
+                    st = cv.wait_timeout(st, Duration::from_millis(100)).unwrap().0;
+                }
+            };
+            let r = self.node.check_transfer_mode(&raw, route, Checks::Proofs);
+            self.verified(key, r);
+        }
+    }
+
+    /// The node's answer on a verifying transfer's proofs.
+    fn verified(&self, key: Key, r: Result<(B32, bool), RpcError>) {
+        let af = self.admit_first.clone().unwrap_or_default();
+        let nf1 = key.0;
+        let mut st = self.af.0.lock().unwrap();
+        let Some(mut v) = st.items.remove(&key) else { return };
+        let verdict = match r {
+            Ok(_) => None,
+            Err(RpcError::Node(code, m)) => Some(refusal_of(code, &m)),
+            Err(_) => Some(TransferRefusal::Busy),
+        };
+        let drop_reason = match verdict {
+            None => {
+                drop(st);
+                let r = self.api.with(|b, now| {
+                    let r = b.submit_transfer(now, v.leaf.submission.clone(), FROM_WALLET);
+                    b.poll(now);
+                    r
+                });
+                let mut st = self.af.0.lock().unwrap();
+                match r.outcome {
+                    // In the core: other copies under this nf_1 are moot.
+                    bundler_core::Admit::Accepted { .. } | bundler_core::Admit::AlreadyHeld => {
+                        st.items.retain(|k, _| k.0 != nf1);
+                        st.dropped.remove(&nf1);
+                    }
+                    other => {
+                        let why = match admit_reason(other) {
+                            Some(TransferRefusal::AnchorWindow) => WireDrop::Expired,
+                            Some(TransferRefusal::Spent | TransferRefusal::Conflict) => WireDrop::ConflictMined,
+                            Some(TransferRefusal::BadProof) => WireDrop::BadProof,
+                            _ => WireDrop::Evicted,
+                        };
+                        if st.copies(&nf1) == 0 {
+                            st.record_drop(nf1, why);
+                        }
+                    }
+                }
+                return;
+            }
+            Some(TransferRefusal::Busy | TransferRefusal::Capacity) => {
+                if v.since.elapsed() < af.give_up {
+                    v.next_try = Instant::now() + af.retry;
+                    st.items.insert(key, v);
+                    st.queue.push_back(key);
+                    return;
+                }
+                WireDrop::Expired
+            }
+            Some(why @ (TransferRefusal::BadProof | TransferRefusal::Malformed | TransferRefusal::WrongRoute)) => {
+                // A verdict on these bytes: remembered, and charged to the submitter's credential.
+                drop(st);
+                self.remember_refusal(key, why);
+                st = self.af.0.lock().unwrap();
+                st.strikes.entry(v.cred.clone()).or_default().push_back(Instant::now());
+                WireDrop::BadProof
+            }
+            Some(TransferRefusal::AnchorWindow) => WireDrop::Expired,
+            Some(TransferRefusal::Spent | TransferRefusal::Conflict | TransferRefusal::Duplicate) => WireDrop::ConflictMined,
+            Some(TransferRefusal::FeeTooLow) => WireDrop::Evicted,
+        };
+        let held = self.api.with(|c, _| c.mempool.entries.contains_key(&nf1));
+        if st.copies(&nf1) == 0 && !held {
+            st.record_drop(nf1, drop_reason);
+        }
     }
 }

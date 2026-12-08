@@ -131,7 +131,12 @@ past it the item answers `busy`. Items with the same `nf1` in one call get one n
 ones answer `accepted`, `duplicate` (or the first one's refusal). An item whose check fails
 internally answers `{"error": …}`; the others complete. At most `--batch-inflight` calls (default
 4) are in progress at once; one more is answered HTTP 503 `busy`. Items are admitted as their
-checks finish; only the replies are ordered.
+checks finish; only the replies are ordered. With `--admit-first`
+the items' checks are the node's cheap ones (`yugen_checktransfer {"checks": "cheap"}`) and the
+proofs follow in the background (`--proof-checks` at once, `{"checks": "proofs"}`): see §2.2 and
+`docs/admit-first.md`. A credential whose submissions fail the proofs `--bad-proof-probation` times
+(default 4) within `--bad-proof-window-s` (600) gets the full synchronous check again; at
+`--bad-proof-ban` (16) it is answered `busy`.
 
 Body cap: `--batch-body-max`, default 33,554,432 bytes (32 MiB, about eleven 1.41 MB leaves in
 hex). A call holds its body, the parsed JSON and the decoded bytes at once, so the cap bounds one
@@ -147,9 +152,16 @@ call times. Decision record: `docs/batch-submit.md`.
 {"status":"pending"}
 {"status":"in-bundle-candidate"}
 {"status":"mined","height":3100950,"txid":"…"}
-{"status":"dropped","reason":"expired"}      // expired | conflict-mined | evicted | reorg | mode-change
+{"status":"dropped","reason":"expired"}      // expired | conflict-mined | evicted | reorg | mode-change | bad-proof
 {"status":"unknown"}
 ```
+**Admit first** (`yugen-bundlerd --admit-first`, credentialed listener only; decision record
+`docs/admit-first.md`): a transfer accepted on the node's cheap checks and whose wallet proofs are
+still being verified answers `{"status":"pending","verifying":true}`. The field is optional (absent
+means false), so a wallet that reads only `status` sees `pending` as before. Only once the proofs pass
+does the transfer enter the bundler's pool (and any sub-bundle); if they fail it answers
+`{"status":"dropped","reason":"bad-proof"}` and its bytes are refused `bad-proof` from then on. The
+open wallet listener (§2.3a) never admits first.
 
 ### 2.3 What it replaces
 `sendrawtransaction` keeps taking leaf transactions (the wallet's fallback, decision record

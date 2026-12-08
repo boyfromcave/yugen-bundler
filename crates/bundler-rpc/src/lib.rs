@@ -387,7 +387,7 @@ impl Guards {
         let snapshot: Vec<Hash32> = self.pending.lock().unwrap().get(&ip).map(|e| e.nfs.iter().map(|x| x.0).collect()).unwrap_or_default();
         let settled: Vec<Hash32> = snapshot
             .into_iter()
-            .filter(|nf1| !matches!(api.transfer_status(nf1), Ok(bundler_proto::TransferStatus::Pending | bundler_proto::TransferStatus::InBundleCandidate)))
+            .filter(|nf1| !matches!(api.transfer_status(nf1), Ok(bundler_proto::TransferStatus::Pending { .. } | bundler_proto::TransferStatus::InBundleCandidate)))
             .collect();
         let mut p = self.pending.lock().unwrap();
         let e = p.entry(ip).or_default();
