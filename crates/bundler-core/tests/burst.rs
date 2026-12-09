@@ -144,10 +144,19 @@ fn lone_transfer_goes_in_the_next_block() {
 /// Before T-1 (the record's baseline): the defaults as deployed, deadline cut off.
 #[test]
 fn baseline_without_deadline_cut() {
-    for (n, spread, proof) in [(100, 0, 0), (100, 10_000, 0), (100, 10_000, 2_000), (1_500, 0, 0), (1_500, 74_000, 0)] {
+    // Pinned: with the option off the planner behaves as before T-1 (lone groups of 4 first).
+    let want: [Vec<Vec<u32>>; 5] = [
+        vec![vec![100], vec![], vec![]],
+        vec![vec![4, 4, 4, 4], vec![68, 16], vec![]],
+        vec![vec![4, 4, 4, 4], vec![84], vec![]],
+        vec![vec![1_500], vec![], vec![]],
+        vec![vec![4, 4, 4, 4], vec![346, 100, 100, 100], vec![838]],
+    ];
+    for ((n, spread, proof), want) in [(100, 0, 0), (100, 10_000, 0), (100, 10_000, 2_000), (1_500, 0, 0), (1_500, 74_000, 0)].into_iter().zip(want) {
         let cfg = Config { max_bundle_transfers: 1_500, deadline_cut: false, ..Config::default() };
         let v = run(cfg, Burst { n, spread_ms: spread, proof_ms: proof, miners: 40, blocks: 3 });
         println!("baseline n={n} spread={spread} proof={proof}: {v:?}");
+        assert_eq!(v, want, "n={n} spread={spread} proof={proof}");
     }
 }
 

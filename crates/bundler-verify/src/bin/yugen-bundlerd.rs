@@ -102,9 +102,10 @@ fn main() {
         // T-1 (decision record 2026-12-08): plan toward the next block deadline; off with
         // --no-deadline-cut (the cadence and gain triggers then close trees, as before).
         deadline_cut: !o.contains_key("no-deadline-cut"),
-        block_interval_ms: num("block-interval-ms", Config::default().block_interval_ms),
+        block_interval_ms: Some(num("block-interval-ms", Config::default().block_interval_ms)).filter(|x| *x > 0).unwrap_or_else(|| die("--block-interval-ms")),
         deliver_margin_ms: num("deliver-margin-ms", Config::default().deliver_margin_ms),
-        cap_flight_max: (num("cap-flight-max", 4) as usize).max(1),
+        // --no-deadline-cut restores the previous planner: one cap in flight unless set.
+        cap_flight_max: (num("cap-flight-max", if o.contains_key("no-deadline-cut") { 1 } else { 4 }) as usize).max(1),
         sub_wait_ms: num("sub-wait-ms", Config::default().sub_wait_ms),
         cap_max_wait_ms: num("cap-max-wait-ms", Config::default().cap_max_wait_ms),
         activation_height: activation,

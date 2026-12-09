@@ -89,7 +89,6 @@ pub struct Config {
     pub deadline_cut: bool,
     /// T-1: time kept before the deadline for the root check and `submitbundle`.
     pub deliver_margin_ms: Ms,
-    /// The most cap merges in flight at once (was 1). The deadline cut may go up to twice this.
     /// The most cap merges in flight at once for the trigger caps (was 1). The deadline cut makes one
     /// cap a deadline whatever this is.
     pub cap_flight_max: usize,

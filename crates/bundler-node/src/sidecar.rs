@@ -85,6 +85,8 @@ struct Courier {
     back: Receiver<Receipt>,
     /// Roots handed over and not answered yet.
     busy: BTreeSet<B32>,
+    /// The root check the thread runs, taken back if the thread dies.
+    check: Option<Arc<RootCheck>>,
 }
 
 /// Deposits' input coins are checked on every new block and every this many steps.
@@ -124,7 +126,8 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
     pub fn start_courier<S: NodeRpc + Send + 'static>(&mut self, submitter: S) {
         let (out, rx) = mpsc::channel::<Parcel>();
         let (tx, back) = mpsc::channel::<Receipt>();
-        let check = self.root_check.take();
+        let check = self.root_check.take().map(Arc::new);
+        let kept = check.clone();
         std::thread::Builder::new()
             .name("deliver".into())
             .spawn(move || {
@@ -137,7 +140,7 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
                 }
             })
             .expect("deliver thread");
-        self.courier = Some(Courier { out, back, busy: BTreeSet::new() });
+        self.courier = Some(Courier { out, back, busy: BTreeSet::new(), check: kept });
     }
 
     /// Roots handed to the courier and not answered yet.
@@ -323,7 +326,7 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
             }
             self.settle(root, r, st);
         }
-        let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers).take(room).collect();
+        let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers && !self.courier.as_ref().is_some_and(|k| k.busy.contains(&c.root))).take(room).collect();
         for c in fresh {
             let root = c.root;
             if let Some(courier) = self.courier.as_mut() {
@@ -331,11 +334,29 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
                 // answered root is; a transport error un-marks it (settle), so it is retried.
                 self.delivered.insert(root, tip);
                 courier.busy.insert(root);
-                if courier.out.send(Parcel(c)).is_err() {
-                    courier.busy.remove(&root);
-                    self.delivered.remove(&root);
+                match courier.out.send(Parcel(c)) {
+                    Ok(()) => continue,
+                    Err(mpsc::SendError(Parcel(c))) => {
+                        // The deliver thread is gone (it panicked): say so and deliver inline from now on.
+                        eprintln!("deliver thread gone: delivering on the step loop");
+                        let gone = self.courier.take().unwrap();
+                        self.delivered.remove(&root);
+                        if let Some(a) = gone.check {
+                            match Arc::try_unwrap(a) {
+                                Ok(f) => self.root_check = Some(f),
+                                // Never deliver without the root check.
+                                Err(_) => return Ok(()),
+                            }
+                        }
+                        if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
+                            self.settle(root, None, st);
+                        } else {
+                            let r = self.node.submit_bundle(&candidate_to_wire(c));
+                            self.settle(root, Some(r), st);
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
             if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
                 self.settle(root, None, st);
