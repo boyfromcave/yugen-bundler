@@ -93,6 +93,8 @@ pub enum CapTrigger {
     Gain,
     Latency,
     Full,
+    /// T-1: the cut for the next block deadline (`Config::deadline_cut`).
+    Deadline,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,7 +106,7 @@ pub struct Stats {
     pub cap_merges_reused: u64,
     pub caps_superseded: u64,
     pub caps_planned: u64,
-    pub cap_triggers: [u64; 4],
+    pub cap_triggers: [u64; 5],
     pub nodes_proven: u64,
     pub nodes_killed_proven: u64,
     pub nodes_killed_unproven: u64,
@@ -224,6 +226,14 @@ pub struct Bundler<V> {
     refused_hold: BTreeSet<Nf>,
     last_cap_ms: Ms,
     last_cap_try_ms: Ms,
+    /// T-1: when the last block was connected live (0: none yet, no deadline known).
+    last_block_ms: Ms,
+    /// T-1: when the last deadline cut was made, and the deadline it was made for.
+    last_cut_ms: Ms,
+    cut_for_ms: Ms,
+    /// T-1: the parentless nodes the last cut left out of its cap (alone, near expiry, or over a
+    /// limit): they go out as they are.
+    cut_left: BTreeSet<NodeId>,
     relayed: Option<(B32, u64, Ms)>,
     events: Vec<Event>,
     /// Notices to miners about their leases (C-28), drained by the owner.
@@ -246,6 +256,10 @@ pub struct Bundler<V> {
     next_id: u64,
     jobs_seq: u64,
 }
+
+/// How long past its deadline a lease whose proof arrived waits for the verdict before it runs out
+/// after all (the b2verify call's own timeout, `--b2timeout-s` 600).
+pub const RECEIVED_BACKSTOP_MS: Ms = 600_000;
 
 /// The root proofs' lengths used before a root exists (§16.2's figures, design-transfer-pipeline §4.1).
 const ROOT_PROOF_EST: (u64, u64) = (875_309, 713_602);
@@ -276,6 +290,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             refused_hold: BTreeSet::new(),
             last_cap_ms: 0,
             last_cap_try_ms: 0,
+            last_block_ms: 0,
+            last_cut_ms: 0,
+            cut_for_ms: 0,
+            cut_left: BTreeSet::new(),
             relayed: None,
             events: Vec::new(),
             notices: Vec::new(),
@@ -342,6 +360,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 self.events.push(Event::TransferDropped { nf1, reason: DropReason::ModeChange });
             }
         }
+        self.last_block_ms = now;
         let cfg = self.cfg.clone();
         let (mined, dropped) = self.mempool.connect(&cfg, &self.chain, &b.applied, &b.spent_other);
         for nf1 in mined {
@@ -528,6 +547,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if x.early.as_ref().is_some_and(|e| !e.top_issued) {
                 x.early.as_mut().unwrap().top_issued = true; // no longer held
             }
+        }
+        if n.merge_kind == Some(MergeKind::Cap) && n.in_flight() && why != DeadReason::Mined {
+            // T-1: its children are top-level again; the next pass may cut for this deadline again.
+            self.cut_for_ms = 0;
         }
         n.state = NodeState::Dead(why);
         if self.delivered.remove(&id).is_some() {
@@ -1162,20 +1185,25 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         }
         // The latency bound holds even while a cap is in flight; the other triggers wait for it.
         let oldest = unc.iter().map(|id| self.nodes[id].oldest_proven_ms).min().unwrap();
-        if oldest + self.cfg.cap_max_wait_ms <= now {
+        // With the deadline cut on, every node is capped at the next cut, at most one block interval
+        // plus the cut's lead away: the latency bound is only a backstop past that.
+        let max_wait = if self.deadline_active() { self.cfg.cap_max_wait_ms.max(2 * self.cfg.block_interval_ms) } else { self.cfg.cap_max_wait_ms };
+        if oldest + max_wait <= now {
             return Some(CapTrigger::Latency);
         }
-        if self.flight.iter().any(|id| self.nodes.get(id).is_some_and(|n| n.is_cap() && n.in_flight())) {
+        if self.caps_in_flight() >= self.cfg.cap_flight_max.max(1) {
             return None;
         }
         // A root that admits nothing more is a finished tree: what is beside it starts the next one.
-        let tops: Vec<NodeId> = self.live_tops().into_iter().filter(|id| !self.is_full(&self.nodes[id])).collect();
+        let deadline = self.deadline_active();
+        let tops: Vec<NodeId> = self.live_tops().into_iter().filter(|id| !self.is_full(&self.nodes[id]) && !(deadline && self.nodes[id].is_cap())).collect();
         let transfers: usize = tops.iter().map(|id| self.nodes[id].leaves.len()).sum();
         let (bytes, nodes, payees) = tops.iter().fold((0, 0, 0), |a, id| (a.0 + self.nodes[id].record_bytes, a.1 + self.nodes[id].n_nodes, a.2 + self.nodes[id].n_payees));
         if transfers >= self.cfg.max_bundle_transfers || !self.est_fits(bytes, nodes + 2, payees, 2) {
             return Some(CapTrigger::Full);
         }
-        if tops.len() < 2 {
+        if tops.len() < 2 || self.deadline_active() {
+            // The deadline cut replaces the cadence and gain triggers (T-1).
             return None;
         }
         if self.last_cap_ms + self.cfg.cap_interval_ms <= now {
@@ -1244,10 +1272,18 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// TP-5 rules 2 and 3: cap merges over the top-level proven nodes, highest fees first, the
     /// previous root among them while depth allows. When it does not and `cap_recap` is set, the
     /// cap is planned over the previous caps' non-cap descendants instead (decision C-7).
-    fn plan_cap(&mut self, now: Ms) -> bool {
-        let tops = self.live_tops();
-        let fresh_enough = |n: &BNode| n.state == NodeState::Proven && self.chain.blocks_left(n.min_anchor) >= self.cfg.merge_margin;
-        let wrap: Vec<NodeId> = tops.into_iter().filter(|id| fresh_enough(&self.nodes[id]) && !self.is_full(&self.nodes[id])).collect();
+    fn plan_cap(&mut self, now: Ms, with_flight: bool) -> bool {
+        let mut tops = self.live_tops();
+        if with_flight {
+            // T-1: the cut also takes the parentless nodes still being proved; the cap merges wait
+            // for them (a merge opens only once every child is proven and checked).
+            tops.extend(self.flight_frontier());
+        }
+        let fresh_enough = |n: &BNode| (n.state == NodeState::Proven || (with_flight && n.in_flight())) && self.chain.blocks_left(n.min_anchor) >= self.cfg.merge_margin;
+        // With the deadline cut on, a cap root is a finished tree on its way to the node: it is not
+        // wrapped again (the wrapping cap would die when the node accepts the root).
+        let deadline = self.deadline_active();
+        let wrap: Vec<NodeId> = tops.into_iter().filter(|id| fresh_enough(&self.nodes[id]) && !self.is_full(&self.nodes[id]) && !(deadline && self.nodes[id].is_cap())).collect();
         let mut chosen = self.select(wrap.clone());
         let mut flattened: Vec<NodeId> = Vec::new();
         if self.cfg.cap_recap && wrap.iter().any(|id| self.nodes[id].is_cap() && !chosen.contains(id)) {
@@ -1390,10 +1426,101 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         }
     }
 
+    /// T-1: whether the planner works toward the next block deadline (configured, and a block has
+    /// been seen live, so the deadline is known).
+    pub fn deadline_active(&self) -> bool {
+        self.cfg.deadline_cut && self.last_block_ms != 0
+    }
+
+    /// T-1: the next block deadline: the last block's arrival plus whole block intervals, the first
+    /// one still ahead.
+    pub fn deadline(&self, now: Ms) -> Option<Ms> {
+        if !self.deadline_active() {
+            return None;
+        }
+        let i = self.cfg.block_interval_ms.max(1);
+        let mut d = self.last_block_ms + i;
+        if d <= now {
+            d += (now - d) / i * i + i;
+        }
+        Some(d)
+    }
+
+    /// T-1: the predicted time from a cut to a delivered root: one level of proofs for the sub-bundles
+    /// and one per merge level of the tree the pending work makes, each level an Internal and a Top
+    /// proof plus two hand-offs, then `deliver_margin_ms` for the root check and `submitbundle`.
+    pub fn cut_lead(&self) -> Ms {
+        let pending = self.uncovered.iter().filter(|n| self.candidate_ok(n)).count();
+        let held = self.frontier_transfers();
+        let subs = (pending + held).div_ceil(params::BUNDLE_LEAVES_MAX).max(1);
+        let mut depth = 0u64;
+        let mut w = 1usize;
+        while w < subs {
+            w *= params::BUNDLE_ARITY_MAX;
+            depth += 1;
+        }
+        let step = self.cfg.predicted.b_internal_ms + self.cfg.predicted.b_top_ms + 2 * self.cfg.handoff_ms;
+        (depth + 1) * step + self.cfg.deliver_margin_ms
+    }
+
+    /// The transfers under parentless, non-cap live nodes (proven or being proved).
+    fn frontier_transfers(&self) -> usize {
+        self.nodes.values().filter(|n| n.parent.is_none() && !n.is_cap() && !n.superseded && (n.in_flight() || n.state == NodeState::Proven)).map(|n| n.leaves.len()).sum()
+    }
+
+    /// Parentless non-cap nodes still being proved.
+    fn flight_frontier(&self) -> Vec<NodeId> {
+        self.flight.iter().filter(|id| self.nodes.get(*id).is_some_and(|n| n.in_flight() && n.parent.is_none() && !n.is_cap() && !n.superseded)).copied().collect()
+    }
+
+    /// Cap trees being proved (their roots). Invariant (T-1): caps are planned only over parentless nodes and a
+    /// node has one parent, so caps in flight never share a child or a transfer.
+    pub fn caps_in_flight(&self) -> usize {
+        self.flight.iter().filter(|id| self.nodes.get(*id).is_some_and(|n| n.is_cap() && n.in_flight() && n.parent.is_none())).count()
+    }
+
+    fn deadline_cut_due(&mut self, now: Ms) -> bool {
+        let Some(d) = self.deadline(now) else { return false };
+        // One cut a deadline; not bounded by `cap_flight_max`, which bounds the trigger caps.
+        d != self.cut_for_ms && now + self.cut_lead() >= d
+    }
+
+    /// T-1: whether a proven parentless node may be offered for delivery. With the deadline cut on,
+    /// a parentless node is still to be merged into the tree of the next cut (it could not be mined
+    /// before that block anyway). A cap root, a tree that admits nothing more, and the node the last
+    /// cut left out of its cap (alone: threshold 1, a lone transfer still goes out for the next block;
+    /// or near expiry, or over a limit) go out at once.
+    pub fn offerable(&self, n: &BNode) -> bool {
+        !self.deadline_active() || n.merge_kind == Some(MergeKind::Cap) || self.cut_left.contains(&n.id) || self.is_full(n)
+    }
+
     /// One pass of the assembler: sub-bundles, regular merges, then the close rules (TP-5).
     pub fn assemble(&mut self, now: Ms) {
         if !self.cfg.node_bundle {
             return;
+        }
+        if self.deadline_cut_due(now) {
+            self.build_subs(now, true);
+            self.build_merges(now);
+            let mut frontier = self.uncapped();
+            frontier.extend(self.flight_frontier());
+            if !frontier.is_empty() {
+
+                self.last_cap_try_ms = now;
+                self.last_cut_ms = now;
+                self.cut_for_ms = self.deadline(now).unwrap();
+                self.stats.cap_triggers[CapTrigger::Deadline as usize] += 1;
+                let planned = self.plan_cap(now, true);
+                if planned {
+                    self.last_cap_ms = now;
+                }
+                // Left out: everything when no cap could be planned (a lone node among them), and a
+                // node too near its anchor's expiry to be merged. A node left over by a size limit
+                // waits for the next cut, which takes it with what arrives meanwhile.
+                let margin = self.cfg.merge_margin;
+                self.cut_left = frontier.into_iter().filter(|id| self.nodes.get(id).is_some_and(|n| n.parent.is_none() && (!planned || self.chain.blocks_left(n.min_anchor) < margin))).collect();
+                self.recompute_candidate(now);
+            }
         }
         let trigger = self.cap_trigger(now);
         self.build_subs(now, trigger.is_some());
@@ -1401,13 +1528,16 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         if let Some(t) = trigger {
             let wait = self.uncapped().iter().map(|id| now.saturating_sub(self.nodes[id].oldest_proven_ms)).max().unwrap_or(0);
             self.last_cap_try_ms = now;
-            if self.plan_cap(now) {
+            // With the deadline cut on, a trigger cap (full tree, latency backstop) also takes the
+            // nodes being proved, as the cut does.
+            let with_flight = self.deadline_active();
+            if self.plan_cap(now, with_flight) {
                 self.stats.cap_triggers[t as usize] += 1;
                 self.stats.max_uncapped_wait_ms = self.stats.max_uncapped_wait_ms.max(wait);
                 self.last_cap_ms = now;
             }
         }
-        if self.cfg.idle_drain {
+        if self.cfg.idle_drain && !self.deadline_active() {
             self.drain(now);
         }
     }
@@ -1435,13 +1565,19 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         }
     }
 
+    /// When a lease runs out: its deadline, or once its proof is in, the deadline plus
+    /// [`RECEIVED_BACKSTOP_MS`] (a verdict that never comes, a proof dropped by a full queue).
+    fn lease_end(l: &crate::node::Lease) -> Ms {
+        if l.received { l.deadline_ms + RECEIVED_BACKSTOP_MS } else { l.deadline_ms }
+    }
+
     fn expire_leases(&mut self, now: Ms) {
         let ids: Vec<TaskId> = self.leased.iter().copied().collect();
         for id in ids {
             let mut voids = Vec::new();
             let t = self.tasks.get_mut(&id).unwrap();
             let node = t.node;
-            for l in t.leases.iter_mut().filter(|l| !l.expired && !l.released && l.deadline_ms <= now) {
+            for l in t.leases.iter_mut().filter(|l| !l.expired && !l.released && Self::lease_end(l) <= now) {
                 l.expired = true;
                 l.timed_out = true;
                 self.stats.leases_expired += 1;
@@ -1537,7 +1673,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if !t.leases.is_empty() && !speculative && !t.paired() {
                 self.stats.reassigned += 1;
             }
-            t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false });
+            t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false, received: false });
             (t.node, t.kind)
         };
         self.ready.remove(&tid);
@@ -2175,7 +2311,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         };
         for id in &self.leased {
             for l in self.tasks[id].leases.iter().filter(|l| !l.expired && !l.released) {
-                put(l.deadline_ms);
+                put(Self::lease_end(l));
             }
         }
         for nf1 in &self.uncovered {
@@ -2192,7 +2328,15 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 }
             }
         }
-        if any_top >= 2 {
+        // T-1: the next deadline cut (and the deadline itself, after which the next one is due).
+        if let Some(d) = self.deadline(now) {
+            // A cut time already reached is acted on by the next poll (an arrival polls), not a timer.
+            if d != self.cut_for_ms {
+                put(d.saturating_sub(self.cut_lead()));
+            }
+            put(d);
+        }
+        if any_top >= 2 && !self.deadline_active() {
             put(self.last_cap_ms + self.cfg.cap_interval_ms);
             put(self.last_cap_try_ms + self.cfg.cap_min_gap_ms);
         }
@@ -2220,9 +2364,15 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// job a verifier thread runs; `Err` the answer now (an oversize proof is invalid at once).
     pub fn admit_proof(&mut self, now: Ms, tid: TaskId, mid: MinerId, proof: Vec<u8>) -> Result<PendingProof, WorkResult> {
         self.miner_seen(now, mid, None);
-        let (_, statement, kind, desig) = self.proof_precheck(tid, mid)?;
+        let (li, statement, kind, desig) = self.proof_precheck(tid, mid)?;
         if proof.len() as u64 > params::PROOF_BYTES_MAX {
             return Err(self.proof_invalid(now, tid, mid, desig));
+        }
+        // The proof is in: its lease stops running while the proof waits for its verdict, so a
+        // verify queue under load does not expire it, void its pair and double the next copy's
+        // lease (the compounding the 2026-12-08 record names).
+        if let Some(l) = self.tasks.get_mut(&tid).and_then(|t| t.leases.get_mut(li)) {
+            l.received = true;
         }
         let (auth_mode, depth) = self.tasks.get(&tid).and_then(|t| self.nodes.get(&t.node)).map_or((0, 0), |n| (n.mode, n.depth));
         Ok(PendingProof { tid, mid, kind, statement, auth_mode, depth, proof })
@@ -2491,7 +2641,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// The candidate root (TP-5): the proven live node with the most applied fees that fits W5,
     /// the record run's term included (SPEC-205). The current candidate keeps a tie.
     fn recompute_candidate(&mut self, _now: Ms) {
-        let mut best: Vec<(Reverse<u64>, bool, u8, NodeId)> = self.proven.iter().map(|id| &self.nodes[id]).filter(|n| n.state == NodeState::Proven && n.live > 0 && self.chain.blocks_left(n.min_anchor) > 0 && !self.holds_reserved(n)).map(|n| (Reverse(n.live_fees), self.candidate != Some(n.id), n.depth, n.id)).collect();
+        let mut best: Vec<(Reverse<u64>, bool, u8, NodeId)> = self.proven.iter().map(|id| &self.nodes[id]).filter(|n| n.state == NodeState::Proven && n.live > 0 && self.chain.blocks_left(n.min_anchor) > 0 && !self.holds_reserved(n) && (n.parent.is_none() || !self.deadline_active()) && self.offerable(n)).map(|n| (Reverse(n.live_fees), self.candidate != Some(n.id), n.depth, n.id)).collect();
         best.sort();
         let pick = best.iter().find(|b| self.weigh(&self.nodes[&b.3]).2).map(|b| b.3);
         if pick != self.candidate {
@@ -2536,7 +2686,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         let mut ids: Vec<(bool, std::cmp::Reverse<u64>, NodeId)> = self
             .nodes
             .values()
-            .filter(|n| n.state == NodeState::Proven && n.parent.is_none() && n.bound.is_some() && n.live * 2 >= n.leaves.len() as u32 && n.live > 0 && !self.holds_reserved(n))
+            .filter(|n| n.state == NodeState::Proven && n.parent.is_none() && n.bound.is_some() && n.live * 2 >= n.leaves.len() as u32 && n.live > 0 && !self.holds_reserved(n) && self.offerable(n))
             .map(|n| (Some(n.id) != self.candidate, std::cmp::Reverse(n.live_fees), n.id))
             .collect();
         ids.sort();

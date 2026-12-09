@@ -14,7 +14,7 @@ fn script(name: &str, body: &str) -> (B2Process, PathBuf) {
     let bin = dir.join("b2verify");
     std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let cfg = B2Config { bin, plan: dir.clone(), rate: 2, work: dir.join("work"), timeout: Duration::from_millis(800), max_running: 1, own_group: true, serve: false, start_timeout: Duration::from_secs(5) };
+    let cfg = B2Config { bin, plan: dir.clone(), rate: 2, work: dir.join("work"), timeout: Duration::from_secs(10), max_running: 1, own_group: true, serve: false, start_timeout: Duration::from_secs(5) };
     (B2Process::new(cfg).unwrap(), dir)
 }
 
@@ -56,7 +56,9 @@ fn every_failure_rejects() {
     assert!(matches!(p.verify_node(TaskKind::BTop, 0, 0, &D, &wire(&D)), Err(B2Reject::Exit(Some(0), _))));
     let (p, _) = script("silent", "exit 0");
     assert!(matches!(p.verify_node(TaskKind::BTop, 0, 0, &D, &wire(&D)), Err(B2Reject::Exit(Some(0), _))));
+    // The helper's timeout is generous (a loaded host runs a shell slowly); this case sets its own.
     let (p, _) = script("slow", "sleep 5; echo \"ACCEPT late\"");
+    let p = B2Process::new(B2Config { timeout: Duration::from_millis(800), ..p.cfg.clone() }).unwrap();
     let t = Instant::now();
     assert_eq!(p.verify_node(TaskKind::BTop, 0, 0, &D, &wire(&D)), Err(B2Reject::Timeout));
     assert!(t.elapsed() < Duration::from_secs(3));
@@ -129,7 +131,6 @@ fn several_at_once_up_to_max_running() {
     let body = "d=$(dirname \"$0\"); mkdir -p \"$d/run\"; f=\"$d/run/$$\"; touch \"$f\"; ls \"$d/run\" | wc -l >> \"$d/seen\"; sleep 0.3; rm \"$f\"; echo \"ACCEPT x\"";
     let (p, dir) = script("slots2", body);
     let p = std::sync::Arc::new(B2Process::new(B2Config { max_running: 2, timeout: Duration::from_secs(5), ..p.cfg.clone() }).unwrap());
-    let t = Instant::now();
     let hs: Vec<_> = (0..4).map(|_| { let p = p.clone(); std::thread::spawn(move || p.verify_node(TaskKind::BTop, 0, 0, &D, &wire(&D))) }).collect();
     for h in hs {
         assert_eq!(h.join().unwrap(), Ok(()));
@@ -137,8 +138,8 @@ fn several_at_once_up_to_max_running() {
     let seen: Vec<usize> = std::fs::read_to_string(dir.join("seen")).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
     assert_eq!(seen.len(), 4);
     assert!(seen.iter().all(|&n| n <= 2), "never more than two at once: {seen:?}");
-    // Two at a time: about two call times, not four.
-    assert!(t.elapsed() < Duration::from_millis(1100), "{:?}", t.elapsed());
+    // Two did run at once (a wall-clock bound would fail on a loaded host).
+    assert!(seen.contains(&2), "two at once: {seen:?}");
 }
 
 #[test]

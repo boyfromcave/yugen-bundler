@@ -6,6 +6,7 @@
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2serve 1] [--b2timeout-s 60] [--b2start-timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60]] \
+//!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
 //!         [--admit-first [--proof-checks 2] [--verify-queue-max 4096] [--bad-proof-probation 4] [--bad-proof-ban 16] [--bad-proof-ban-total 64] [--bad-proof-window-s 600]] [--trust-forwarded]
@@ -28,7 +29,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches("--").to_string();
-        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" {
+        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" || k == "no-deadline-cut" || k == "inline-deliver" {
             o.insert(k, "1".into());
             i += 1;
         } else {
@@ -41,6 +42,7 @@ fn main() {
     let activation = num("activation-height", yugen_ref::params::ACTIVATION_HEIGHT as u64) as u32;
     let client = Client { addr: o.get("node").cloned().unwrap_or_else(|| die("--node")), auth: o.get("node-auth").cloned(), timeout: Duration::from_secs(60) };
     let node = Ycashd(client.clone(), activation);
+    let courier_client = client.clone();
     let work = std::path::PathBuf::from(get("work", "target/bundlerd"));
 
     // System B proofs are verified this many at once (`--b2workers`). With `--b2serve 1` (the
@@ -97,6 +99,15 @@ fn main() {
     let pool = Arc::new(SplitPool::new(v.clone() as Arc<dyn ProofVerifier + Send + Sync>, 2, 64, b_workers, (num("b2queue", 4) as usize).max(b_workers)));
     let cfg = Config {
         max_bundle_transfers: num("max-bundle", 4) as usize,
+        // T-1 (decision record 2026-12-08): plan toward the next block deadline; off with
+        // --no-deadline-cut (the cadence and gain triggers then close trees, as before).
+        deadline_cut: !o.contains_key("no-deadline-cut"),
+        block_interval_ms: Some(num("block-interval-ms", Config::default().block_interval_ms)).filter(|x| *x > 0).unwrap_or_else(|| die("--block-interval-ms")),
+        deliver_margin_ms: num("deliver-margin-ms", Config::default().deliver_margin_ms),
+        // --no-deadline-cut restores the previous planner: one cap in flight unless set.
+        cap_flight_max: (num("cap-flight-max", if o.contains_key("no-deadline-cut") { 1 } else { 4 }) as usize).max(1),
+        sub_wait_ms: num("sub-wait-ms", Config::default().sub_wait_ms),
+        cap_max_wait_ms: num("cap-max-wait-ms", Config::default().cap_max_wait_ms),
         activation_height: activation,
         sub_leaves_max: num("sub-leaves", 4) as usize,
         // The network byte the leaf statement binds (ycash6 `NetworkByte`: 0 main, 1 test, 2 regtest).
@@ -182,6 +193,11 @@ fn main() {
     } else if serve && v.0.b.is_some() {
         let v = v.clone();
         sc.root_check = Some(Box::new(move |c| v.0.b.as_ref().is_some_and(|p| p.verify_root(0, c.depth, &c.root, &c.proof_b).is_ok())));
+    }
+    // Delivery off the step loop (root check and submitbundle on their own thread); --inline-deliver
+    // keeps it on the loop. After the root check is set: the courier takes it.
+    if !o.contains_key("inline-deliver") {
+        sc.start_courier(Ycashd(courier_client, activation));
     }
     let mut last = (usize::MAX, 0, 0, 0);
     let mut last_v = 0usize;

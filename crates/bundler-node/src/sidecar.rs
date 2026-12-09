@@ -8,6 +8,7 @@ use bundler_core::api::{candidate_to_wire, CoreApi};
 use bundler_core::chain::{AppliedTransfer, BlockInfo};
 use bundler_core::{Candidate, DepositCheck, ProofVerifier, Source, B32};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -69,6 +70,23 @@ pub struct Sidecar<N, V> {
     /// The node's mempool as the last step read it.
     pool_txids: BTreeSet<String>,
     steps: u64,
+    /// Delivery off the step loop ([`Sidecar::start_courier`]): roots out, answers back.
+    courier: Option<Courier>,
+}
+
+/// One root handed to the courier.
+struct Parcel(Candidate);
+
+/// What the courier did with a root: the root check failed (`None`), or the node's answer.
+struct Receipt(B32, Option<Result<crate::node::BundleReply, RpcError>>);
+
+struct Courier {
+    out: Sender<Parcel>,
+    back: Receiver<Receipt>,
+    /// Roots handed over and not answered yet.
+    busy: BTreeSet<B32>,
+    /// The root check the thread runs, taken back if the thread dies.
+    check: Option<Arc<RootCheck>>,
 }
 
 /// Deposits' input coins are checked on every new block and every this many steps.
@@ -97,7 +115,37 @@ pub fn info_of(b: &NodeBlock) -> BlockInfo {
 
 impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V> {
     pub fn new(node: N, api: Arc<CoreApi<V>>, cfg: Config) -> Self {
-        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), refused_tmp: BTreeSet::new(), pooled: BTreeMap::new(), pool_txids: BTreeSet::new(), steps: 0 }
+        Self { node, api, cfg, root_check: None, chain: BTreeMap::new(), seen: BTreeSet::new(), delivered: BTreeMap::new(), refused_tmp: BTreeSet::new(), pooled: BTreeMap::new(), pool_txids: BTreeSet::new(), steps: 0, courier: None }
+    }
+
+    /// Moves delivery off the step loop: the root check and `submitbundle` (together often longer
+    /// than a block) run on a thread of their own, through `submitter`, one root after another in
+    /// the order handed over, while steps go on following blocks, absorbing and planning. The root
+    /// check set before this call moves to that thread. Answers are applied by the next step
+    /// (see [`Sidecar::deliver`] for the invariants kept).
+    pub fn start_courier<S: NodeRpc + Send + 'static>(&mut self, submitter: S) {
+        let (out, rx) = mpsc::channel::<Parcel>();
+        let (tx, back) = mpsc::channel::<Receipt>();
+        let check = self.root_check.take().map(Arc::new);
+        let kept = check.clone();
+        std::thread::Builder::new()
+            .name("deliver".into())
+            .spawn(move || {
+                for Parcel(c) in rx {
+                    let root = c.root;
+                    let r = if check.as_ref().is_some_and(|f| !f(&c)) { None } else { Some(submitter.submit_bundle(&candidate_to_wire(c))) };
+                    if tx.send(Receipt(root, r)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("deliver thread");
+        self.courier = Some(Courier { out, back, busy: BTreeSet::new(), check: kept });
+    }
+
+    /// Roots handed to the courier and not answered yet.
+    pub fn delivering(&self) -> usize {
+        self.courier.as_ref().map_or(0, |c| c.busy.len())
     }
 
     pub fn tip(&self) -> Option<u32> {
@@ -202,6 +250,47 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         Ok(())
     }
 
+    /// Applies the outcome of one root's delivery: the root check failed (`None`) or the node answered.
+    fn settle(&mut self, root: B32, r: Option<Result<crate::node::BundleReply, RpcError>>, st: &mut Step) {
+        let tip = self.tip().unwrap_or(0);
+        let Some(r) = r else {
+            // Marked so it is not retried; its transfers stay in the core for another tree.
+            self.delivered.insert(root, tip);
+            st.delivered.push((root, Err("root check failed".into())));
+            return;
+        };
+        // Any answer settles it (a refused root is not offered again); a transport error retries.
+        match &r {
+            Ok(reply) => {
+                self.delivered.entry(root).or_insert(tip);
+                if reply.accepted {
+                    // Its records are reserved until it is mined: no other tree takes them meanwhile.
+                    if self.api.with(|core, now| core.bundle_delivered(now, &root)) {
+                        if let Some(t) = &reply.txid {
+                            self.pooled.insert(root, (t.clone(), false));
+                        }
+                    }
+                } else if reply.reason.as_deref().is_some_and(|m| m.contains("nullifier-in-mempool")) {
+                    // The tree dies; its records not in conflict are bundled again at once.
+                    self.api.with(|core, now| core.bundle_refused(now, &root));
+                    self.refused_tmp.insert(root);
+                }
+            }
+            Err(_) => {
+                self.delivered.remove(&root);
+            }
+        }
+        st.delivered.push((root, r.map_err(|e| format!("{e:?}"))));
+    }
+
+    /// Hands the next block's roots to the node: the core's candidates (T-1 decides which are
+    /// offered), at most `per_block_max` new ones a block. With a courier (off the step loop) the
+    /// invariants the inline path keeps by running to completion are kept explicitly: a root is
+    /// marked delivered when handed over, so it counts against the block's room and is not offered
+    /// twice; its records are reserved only when the node accepts it, as inline; a cap the core
+    /// plans over a root still in `submitbundle` dies on acceptance (`bundle_delivered` kills every
+    /// other live tree holding its records); answers are applied on the step loop, in order, so the
+    /// core is only ever changed under its own lock by this thread.
     fn deliver(&mut self, st: &mut Step) -> Result<(), RpcError> {
         let tip = self.tip().unwrap_or(0);
         let this_block = self.delivered.values().filter(|&&h| h == tip).count();
@@ -229,33 +318,52 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
                 self.pooled.insert(root, (txid, m));
             }
         }
-        let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers).take(room).collect();
-        for c in fresh {
-            if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
-                // Marked so it is not retried; its transfers stay in the core for another tree.
-                self.delivered.insert(c.root, tip);
-                st.delivered.push((c.root, Err("root check failed".into())));
-                continue;
+        // Answers the courier has brought back since the last step.
+        let receipts: Vec<Receipt> = self.courier.as_ref().map(|c| c.back.try_iter().collect()).unwrap_or_default();
+        for Receipt(root, r) in receipts {
+            if let Some(c) = self.courier.as_mut() {
+                c.busy.remove(&root);
             }
+            self.settle(root, r, st);
+        }
+        let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers && !self.courier.as_ref().is_some_and(|k| k.busy.contains(&c.root))).take(room).collect();
+        for c in fresh {
             let root = c.root;
-            let r = self.node.submit_bundle(&candidate_to_wire(c));
-            // Any answer settles it (a refused root is not offered again); a transport error retries.
-            if let Ok(reply) = &r {
+            if let Some(courier) = self.courier.as_mut() {
+                // Counted against this block's room and never offered twice from now on, as an
+                // answered root is; a transport error un-marks it (settle), so it is retried.
                 self.delivered.insert(root, tip);
-                if reply.accepted {
-                    // Its records are reserved until it is mined: no other tree takes them meanwhile.
-                    if self.api.with(|core, now| core.bundle_delivered(now, &root)) {
-                        if let Some(t) = &reply.txid {
-                            self.pooled.insert(root, (t.clone(), false));
+                courier.busy.insert(root);
+                match courier.out.send(Parcel(c)) {
+                    Ok(()) => continue,
+                    Err(mpsc::SendError(Parcel(c))) => {
+                        // The deliver thread is gone (it panicked): say so and deliver inline from now on.
+                        eprintln!("deliver thread gone: delivering on the step loop");
+                        let gone = self.courier.take().unwrap();
+                        self.delivered.remove(&root);
+                        if let Some(a) = gone.check {
+                            match Arc::try_unwrap(a) {
+                                Ok(f) => self.root_check = Some(f),
+                                // Never deliver without the root check.
+                                Err(_) => return Ok(()),
+                            }
                         }
+                        if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
+                            self.settle(root, None, st);
+                        } else {
+                            let r = self.node.submit_bundle(&candidate_to_wire(c));
+                            self.settle(root, Some(r), st);
+                        }
+                        continue;
                     }
-                } else if reply.reason.as_deref().is_some_and(|m| m.contains("nullifier-in-mempool")) {
-                    // The tree dies; its records not in conflict are bundled again at once.
-                    self.api.with(|core, now| core.bundle_refused(now, &root));
-                    self.refused_tmp.insert(root);
                 }
             }
-            st.delivered.push((root, r.map_err(|e| format!("{e:?}"))));
+            if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
+                self.settle(root, None, st);
+                continue;
+            }
+            let r = self.node.submit_bundle(&candidate_to_wire(c));
+            self.settle(root, Some(r), st);
         }
         // Forget roots far behind the tip.
         self.delivered.retain(|_, h| *h + self.cfg.seed_blocks >= tip);

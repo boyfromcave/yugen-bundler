@@ -551,7 +551,7 @@ impl<'a> Sim<'a> {
             s.caps_planned += x.caps_planned;
             s.caps_superseded += x.caps_superseded;
             s.cap_merges_reused += x.cap_merges_reused;
-            for i in 0..4 {
+            for i in 0..s.cap_triggers.len() {
                 s.cap_triggers[i] += x.cap_triggers[i];
             }
             s.nodes_proven += x.nodes_proven;
