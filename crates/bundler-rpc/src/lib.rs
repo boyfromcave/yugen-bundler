@@ -836,12 +836,17 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
     req.respond(status, envelope(v2, id, result));
 }
 
-/// The per-client limits of a submission (both routes): the submit cost of the rate bucket, one
-/// submission in flight per client and network, the pending cap; then `run`, then the slot filled
-/// on an admission or a refusal charged. `Err`: refused by a limit (HTTP 429), `run` not called.
-fn guarded_submit(api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>, run: impl FnOnce() -> Result<Value, ApiError>) -> Result<Result<Value, ApiError>, ApiError> {
-    let mut submit_slot = None;
-    let mut reserved = None;
+/// The per-client limits a submission holds while it runs (every route).
+struct SubmitHold<'a> {
+    _slot: Option<Active<'a>>,
+    reserved: Option<Reserved<'a>>,
+}
+
+/// The per-client limits of a submission (every route): the submit cost of the rate bucket, one
+/// submission in flight per client and network, the pending cap. `Err`: refused by a limit (HTTP
+/// 429). Taken before a binary body is read.
+fn submit_limits<'a>(api: &dyn BundlerApi, cfg: &Config, guards: &'a Guards, client: Option<IpAddr>) -> Result<SubmitHold<'a>, ApiError> {
+    let mut hold = SubmitHold { _slot: None, reserved: None };
     if let (Some(r), Some(ip)) = (&cfg.rate, client) {
         if !guards.take(ip, r, (r.submit_cost - 1.0).max(0.0)) {
             return Err(limited("rate-limited"));
@@ -850,21 +855,24 @@ fn guarded_submit(api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: O
     if let (true, Some(ip)) = (cfg.per_client_inflight > 0, client) {
         // One submission of a client at a time: it holds at most one node-check slot.
         match guards.enter(ip, 0, true) {
-            Some(a) => submit_slot = Some(a),
+            Some(a) => hold._slot = Some(a),
             None => return Err(limited("a submission is already in flight")),
         }
     }
     if let (n @ 1.., Some(ip)) = (cfg.pending_per_client, client) {
         match guards.reserve(ip, api, n) {
-            Some(slot) => reserved = Some(slot),
+            Some(slot) => hold.reserved = Some(slot),
             None => return Err(limited("too many pending transfers")),
         }
     }
-    let result = run();
-    if let (Ok(r), Some(ip)) = (&result, client) {
-        // A new admission fills the reserved slot; a duplicate or a refusal releases it.
+    Ok(hold)
+}
+
+/// After a submission: a new admission fills the pending slot; a refusal costs the submit cost again.
+fn submit_done(mut hold: SubmitHold<'_>, cfg: &Config, guards: &Guards, client: Option<IpAddr>, result: &Result<Value, ApiError>) {
+    if let (Ok(r), Some(ip)) = (result, client) {
         if r["accepted"] == true && r["reason"].is_null() {
-            if let (Some(nf1), Some(slot)) = (r["nf1"].as_str().and_then(Hash32::parse), reserved.take()) {
+            if let (Some(nf1), Some(slot)) = (r["nf1"].as_str().and_then(Hash32::parse), hold.reserved.take()) {
                 slot.fill(nf1);
             }
         } else if r["accepted"] == false && r["reason"] != "busy" {
@@ -874,14 +882,20 @@ fn guarded_submit(api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: O
             }
         }
     }
-    drop(reserved);
-    drop(submit_slot);
+}
+
+/// [`submit_limits`], `run`, [`submit_done`].
+fn guarded_submit(api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>, run: impl FnOnce() -> Result<Value, ApiError>) -> Result<Result<Value, ApiError>, ApiError> {
+    let hold = submit_limits(api, cfg, guards, client)?;
+    let result = run();
+    submit_done(hold, cfg, guards, client, &result);
     Ok(result)
 }
 
 /// Reads a body of exactly `len` bytes (`Content-Length`), within the body deadline.
 fn read_exact_body<R: HttpReq>(req: &mut R, cfg: &Config, len: usize) -> Result<Vec<u8>, (u16, ApiError)> {
-    let mut body = Vec::with_capacity(len);
+    // Grown as bytes arrive: a client that declares a length and sends nothing costs nothing.
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
     let started = Instant::now();
     let mut reader = req.reader().take(len as u64);
     let mut chunk = [0u8; 64 * 1024];
@@ -911,7 +925,7 @@ fn parse_sha256(v: &str) -> Option<[u8; 32]> {
 /// transaction's raw bytes as the body, `Content-Length` and `X-Yugen-Sha256` required. Checked and
 /// answered as `submittransfer` with the same transaction would be, under the same limits; the
 /// reply is the same JSON-RPC 2.0 envelope with `id` null.
-fn binary_upload<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>) {
+fn binary_upload<R: HttpReq>(req: R, api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>) {
     let fail = |req: R, status: u16, e: ApiError| req.respond(status, envelope(true, Value::Null, Err(e)));
     let route = match req.path().trim_start_matches(BINARY_PATH) {
         "leaf" => "leaf",
@@ -920,26 +934,49 @@ fn binary_upload<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, gua
     };
     // Everything is decided before the body is read: its length and its digest are declared.
     let Some(len) = req.body_len() else { return fail(req, 411, ApiError::new(codes::INVALID_REQUEST, "Content-Length required")) };
-    if len == 0 || len > cfg.binary_body_max {
+    if len == 0 {
+        return fail(req, 400, ApiError::new(codes::INVALID_REQUEST, "empty body"));
+    }
+    if len > cfg.binary_body_max {
         return fail(req, 413, ApiError::new(codes::TOO_LARGE, "body too large"));
     }
     let Some(want) = req.header(SHA256_HEADER).and_then(|v| parse_sha256(&v)) else {
         return fail(req, 400, ApiError::new(codes::INVALID_REQUEST, "X-Yugen-Sha256 required"));
     };
+    let _ = submit_raw(req, api, cfg, guards, client, route == "leaf", len, want);
+}
+
+/// Takes the per-client limits, then reads exactly `len` bytes, checks them against `want`, and
+/// submits them as a leaf or deposit transaction. Returns the answer it gave (None when it refused
+/// before submitting).
+#[allow(clippy::too_many_arguments)]
+fn submit_raw<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>, leaf: bool, len: usize, want: [u8; 32]) -> Option<Result<Value, ApiError>> {
+    let fail = |req: R, status: u16, e: ApiError| req.respond(status, envelope(true, Value::Null, Err(e)));
+    // The per-client limits first: a client over them never sends its body.
+    let hold = match submit_limits(api, cfg, guards, client) {
+        Ok(h) => h,
+        Err(e) => {
+            fail(req, 429, e);
+            return None;
+        }
+    };
     let body = match read_exact_body(&mut req, cfg, len) {
         Ok(b) => b,
-        Err((st, e)) => return fail(req, st, e),
+        Err((st, e)) => {
+            fail(req, st, e);
+            return None;
+        }
     };
     if sha256_of(&body) != want {
-        return fail(req, 400, ApiError::new(codes::INVALID_PARAMS, "body does not match X-Yugen-Sha256"));
+        fail(req, 400, ApiError::new(codes::INVALID_PARAMS, "body does not match its digest"));
+        return None;
     }
     let tx = bundler_proto::Bytes(body);
-    let st = if route == "leaf" { SubmitTransfer::Leaf { tx } } else { SubmitTransfer::Deposit { tx } };
-    let r = guarded_submit(api, cfg, guards, client, || bundler_proto::with_client(client, || check_transfer(&st).and_then(|_| api.submit_transfer(st)).and_then(to_value)));
-    match r {
-        Ok(result) => req.respond(200, envelope(true, Value::Null, result)),
-        Err(e) => fail(req, 429, e),
-    }
+    let st = if leaf { SubmitTransfer::Leaf { tx } } else { SubmitTransfer::Deposit { tx } };
+    let result = bundler_proto::with_client(client, || check_transfer(&st).and_then(|_| api.submit_transfer(st)).and_then(to_value));
+    submit_done(hold, cfg, guards, client, &result);
+    req.respond(200, envelope(true, Value::Null, result.clone()));
+    Some(result)
 }
 
 fn sha256_of(b: &[u8]) -> [u8; 32] {

@@ -227,9 +227,10 @@ X-Yugen-Sha256: <64 hex digits>           required; SHA-256 of the body, either 
  submittransfer's "tx" for the same route>
 ```
 
-The length and the digest are checked before the body is read (`413` too large, `411` no length,
-`400` no or malformed digest); the body must arrive within the listener's body deadline and must
-hash to the declared digest (`400` otherwise; nothing is submitted).
+Before the body is read: the credential if the listener has one (`401`), the request token and
+the per-client limits (`429`), the length (`411` none, `400` zero, `413` over the cap) and the
+digest header (`400` missing or malformed). Then the body must arrive within the listener's body
+deadline (`408`) and hash to the declared digest (`400`; nothing is submitted).
 
 Answer: HTTP 200 with the JSON-RPC 2.0 envelope `submittransfer` would give, `id` null:
 
