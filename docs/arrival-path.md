@@ -42,3 +42,169 @@ same sweep removes.
 
 Another implementation (a network store shared by several intakes) only has to keep the four rules;
 nothing in the bundler names one.
+
+## 3. Intake, event log and planner (`bundler-core/src/intake.rs`, `log.rs`, `api.rs`)
+
+Switched on by `--blob-dir <dir>` (off by default: without it every transfer is admitted into the
+core with its proofs in memory, as before).
+
+### 3.1 The path of one transfer
+
+1. **Intake.** The node checks the transfer as today (`yugen_checktransfer`). On a pass, the intake
+   checks the planner's lag (§3.5), writes the two wallet proofs to the blob store (one blob each,
+   keyed by SHA-256), computes their statement digests (`proof_hash`), drops the proof bytes and
+   appends a `TransferAdmitted` event: the record (transfer encoding of §7.1, the output vector, a
+   deposit's inputs), the two digests, the two blob keys and lengths, and the source. About 2 KB.
+2. **Planner.** The core consumes the log from its committed offset (`CoreApi::plan_records`),
+   admits each record with every check of `submittransfer` except the two proofs (the intake checked
+   them: `Mempool::submit_record`), commits the offset and answers the submitter by the event's
+   sequence number. The entry holds `HeldProofs::Stored` (keys and lengths), never bytes.
+3. **Leasing.** `getbundletemplate` names a level-0 task's wallet-proof inputs by the blob key
+   (which is the input's `sha256`) and length; the lease path reads no blob.
+4. **Prover download.** `getbundleinputs` (and the HTTPS input channel behind it) reads each stored
+   proof from the store off the core's lock, checked against its key.
+5. **Eviction.** `CoreApi::sweep_blobs` (from `tick` and after each planner step, at most every
+   10 s) removes every blob no held entry or reorg-cache entry points to, past a 120 s grace.
+
+In one process the submitter runs the planner step itself right after its append, so the answer a
+wallet gets is the core's own (accepted, duplicate, conflict, ...), exactly as today. If the
+planner cannot answer (the log cannot be read), the wallet is told `busy`; the record is admitted
+when it can be, and a resubmission is then `duplicate`. The core does not check the proofs of a
+record again: the intake is used only after the node's check (the node-fed bundler).
+
+A record the planner refuses leaves its blobs to the next sweep (blobs are keyed by content, so the
+same bytes may belong to a later record); events the planner cannot decode (a later version) are skipped and logged.
+
+### 3.2 Events (version 1)
+
+Every event is immutable and starts with a version byte (`EVENT_VERSION` = 1) and a kind byte;
+a reader refuses a version or kind it does not know. Proof bytes never appear; only keys.
+
+| Kind | Event | Fields | Written in stage 1 |
+|---|---|---|---|
+| 1 | `TransferAdmitted` | record, proof digests, blob keys and lengths, `b_unchecked`, source | yes, by the intake |
+| 2 | `BVerdict` | `nf1`, System B proof digest, pass | yes, by the System B checker (§4) |
+| 3 | `TransferDropped` | `nf1`, reason | defined |
+| 4 | `JobLeased` | task, miner, deadline | defined |
+| 5 | `ProofReceived` | task, miner, SHA-256 | defined |
+| 6 | `ProofVerdict` | task, miner, ok | defined |
+| 7 | `CapPlanned` | node | defined |
+| 8 | `BundleDelivered` | root | defined |
+| 9 | `BundleAnswered` | root, accepted | defined |
+| 10 | `BlockConnected` | height, hash | defined |
+| 11 | `BlockDisconnected` | height | defined |
+
+### 3.3 The log and its consumers
+
+`EventLog` has four operations: ordered `append` (returns the sequence number), `read` from an
+offset, `commit` of a consumer's next offset, and `retain_from` (retention). The default `DiskLog`
+is an append-only file inside the bundler's directory: frames of `seq | len | 4 bytes of SHA-256 |
+payload`, synced before `append` returns; on open a torn or damaged last frame is cut off (it was
+never acknowledged); offsets are rewritten through a temporary file and a rename. No external
+service; an adapter to an external broker implements the same four operations.
+
+Delivery is at least once, so each consumer is idempotent:
+
+- planner, `TransferAdmitted`: keyed by `nf_1`; the same record again is `AlreadyHeld`.
+- planner, `BVerdict`: keyed by `nf_1` and the System B proof digest; a verdict on a transfer no
+  longer pending, or on other bytes under the same `nf_1` (a fee replacement), changes nothing.
+- (specified) proof verdicts by task id and miner, deliveries and answers by root, blocks by
+  height and hash.
+
+One planner step runs at a time (read, apply, commit under one lock).
+
+### 3.4 Specified, not built in stage 1
+
+- **Replay recovery.** The planner still holds its state in memory as before; on restart it does
+  not yet rebuild from the log. Next task: write the remaining event kinds from the core, checkpoint
+  at a mined block, replay from the checkpoint into a fresh core, and test kill-and-replay in the
+  simulation by comparing states (no admitted transfer lost, no root delivered twice).
+- **Retention** is interim: with no replay yet, the planner cuts the log to its committed offset
+  every 4,096 events. With replay it moves to the checkpoint, after which a mined or expired
+  transfer's events may go.
+- **Restart today.** Records appended and not yet taken by the planner survive a restart and are
+  admitted after it, except those whose System B check was still running (deferred System B): that
+  check died with the process, so they are not admitted and their blobs are swept; the wallet
+  resubmits. Transfers the planner already held are lost from memory on a restart, as before.
+- **Separate intake processes.** What must still change: the answer to the wallet becomes
+  "accepted, pending" (the planner's refusal is then read with `gettransferstatus`); the blob store
+  and the log must be shared (a network store and a log adapter); the refused-bytes cache, the
+  admit-first and deferred-System-B penalty counters and the per-client limits must be shared or
+  partitioned by client; the input channel must serve blobs from the shared store; and the node
+  check must be reachable from every intake (the node's `txfile` form needs a directory shared
+  with the node).
+- **Leases** stay a planner-owned work queue (deadlines, cancellation, reassignment), never log
+  partitions.
+
+### 3.5 Backpressure
+
+The planner's lag is `head - committed("planner")`. An intake refuses a new transfer as `busy`
+when the lag is at `--intake-max-lag` (4096) or the blob store is full (`--blob-max-bytes`,
+8 GiB), before it stores anything. An event once appended is durable, so a transfer that was
+accepted is never dropped by the hand-off while the process lives (restart: §3.4). The daemon's `arrival:` line reports `planner_lag`,
+`b_pending`, `busy`, the time from append to planner (average and maximum) and the store's use.
+
+## 4. Deferred System B (`--defer-b`)
+
+Measured on real transfers, one core: System A about 22-35 ms, System B about 0.66-0.8 s. With
+`--defer-b`, a transfer reaches the planner after the node's cheap checks and System A
+(`yugen_checktransfer` `"checks": "proof-a"`), and System B (`"proof-b"`) runs on `--b-checks`
+background threads. The node's answer lists the proofs it verified in `"systems"`; a pass counts
+only for the systems listed, and a transfer is fully checked only with passes covering "a" and "b"
+for the same bytes. A node that refuses the new values, or answers anything but `["a"]`, gets the
+full check (`"proofs"` / `"all"`), as before. Off by default.
+
+**Combining the two passes.** A transfer is fully checked only with an "a" pass and a "b" pass
+that the node bound (fields `txid`, `proof_sha256` `{a, b}`, `anchor_height`, `reg_root`,
+`tip_height`, `tip_hash`) and that agree on `txid`, `anchor_height`, `reg_root`, `tip_height` and
+`tip_hash`, each naming in `proof_sha256` the SHA-256 of the proof bytes the bundler holds in its
+blob store and will relay. One is never inferred from the other. A "proof-a" pass without the
+fields, or naming other bytes, gets the full check before admission. A "proof-b" pass at another
+tip re-runs "proof-a" at that tip; anything else that does not bind (a reorg at the same height,
+other bytes under the same txid, missing fields) falls back to one combined "proofs" check, which
+must name both held digests when it carries the fields. No combinable pass before the deadline:
+evicted as a timeout. Tests: `bundler-node/tests/deferred_b.rs` (different tips, same height after
+a reorg, other proof bytes under one txid, a node without the fields).
+
+**Exact bytes.** The node checks the raw transaction (structural rules included, such as a
+transparent output without a value balance, which the proofs do not cover: flipping an empty
+`vout` byte leaves the transfer hash and both proofs valid). The record the intake logs (transfer,
+`vout`, inputs) is parsed from exactly those bytes, and the proofs are stored under the SHA-256 of
+their own bytes, so what is planned and bundled is what the node checked.
+
+**Invariant.** No bundle is offered for delivery (`candidate`, `candidates`, `relay_decision`)
+while any transfer in it lacks a passing System B verdict (`Bundler::b_pending`). Tested in
+`bundler-core/tests/deferred_b.rs`. The transfer is planned and proved meanwhile: its level-0
+jobs start beside the check.
+
+**Verdicts** reach the planner as `BVerdict` events (or directly without an intake):
+- pass: nothing changes; the transfer may be delivered.
+- another refusal during the check (anchor out of the window, a nullifier spent meanwhile):
+  evicted as below, without a strike and without refusing the bytes for good.
+- fail (a `bad-proof` refusal): the transfer is
+  evicted (`DropReason::BadProof`), every node holding it and every node above dies, their jobs are
+  cancelled, the other transfers are planned again; the transaction's bytes are refused for good
+  (the refused-bytes cache); the sender gets a bad-proof strike.
+- no verdict within `--b-timeout-s`: never a pass, so the transfer is evicted the same way, but it
+  is not a verdict on the proof: the bytes are not refused for good and the sender is not charged,
+  so a slow or unreachable node never puts honest senders on probation. (Decision taken against
+  the first brief, which charged timeouts too; both reviews flagged the outage case.)
+- verdicts name the System B proof's digest, so a fee replacement under the same `nf_1` is never
+  evicted by its predecessor's verdict; a replaced or dropped transfer leaves the pending set.
+
+**What a prover does with a bad System B leaf.** A System A job is handed only `leaf{i}.a` and
+is unaffected. A level-0 System B internal job verifies the leaf proofs in-circuit; with a bad one
+its witness generation fails (`Unsatisfied`), so it cannot submit a proof. The task protocol has no
+"bad input" message, so today the lease would expire and the prover be charged a missed lease.
+With `--defer-b` the verdict (about 0.8 s) normally arrives long before a level-0 lease ends; the
+eviction then cancels the task and the prover is not charged. If the verdict were later than the
+lease, the prover would be charged: keep `--b-timeout-s` below the level-0 System B lease
+(`--predict-b-internal-ms` sizes it). A "bad input" report from provers is an open protocol item.
+
+**What a sender of bad System B proofs can cost.** Per upload: one System A check, one background
+System B check, and the jobs started on its group before the verdict (at most the level-0 jobs of
+one sub-bundle, which are cancelled at the verdict). Contained by: the bytes refused for good; the
+strikes (probation after 4 within 10 minutes, so that client's next uploads get the full check
+before admission; ban after 16, then `busy`; the credential-wide ban at 64); `--b-pending-max`
+(1024) transfers awaiting a verdict at once, beyond which uploads are checked in full first; and
+the listener's per-client rate, in-flight and pending limits, unchanged.

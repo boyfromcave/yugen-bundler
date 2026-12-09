@@ -9,6 +9,7 @@
 //!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
+//!         [--blob-dir <dir> [--blob-max-bytes 8589934592] [--intake-max-lag 4096]] [--defer-b [--b-checks 2] [--b-timeout-s 30] [--b-pending-max 1024]] \
 //!         [--admit-first [--proof-checks 2] [--verify-queue-max 4096] [--bad-proof-probation 4] [--bad-proof-ban 16] [--bad-proof-ban-total 64] [--bad-proof-window-s 600]] [--trust-forwarded]
 
 use bundler_core::api::CoreApi;
@@ -29,7 +30,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches("--").to_string();
-        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" || k == "no-deadline-cut" || k == "inline-deliver" {
+        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" || k == "no-deadline-cut" || k == "inline-deliver" || k == "defer-b" {
             o.insert(k, "1".into());
             i += 1;
         } else {
@@ -122,7 +123,19 @@ fn main() {
         ..Config::default()
     };
     let core = Bundler::new(cfg, VerifierRef(v.clone()));
-    let api = Arc::new(CoreApi::new(core).with_pool(pool));
+    let mut api = CoreApi::new(core).with_pool(pool);
+    // The arrival path (docs/arrival-path.md §3): with --blob-dir, checked transfers' wallet proofs
+    // are written once to a blob store there and the core holds records only. Off by default.
+    if let Some(dir) = o.get("blob-dir") {
+        let store = bundler_core::blob::DiskBlobStore::open(dir, num("blob-max-bytes", 8 << 30)).unwrap_or_else(|e| die(&format!("--blob-dir: {e}")));
+        // The event log to the planner lives beside the blobs (embedded, append-only, synced).
+        let log = bundler_core::log::DiskLog::open(std::path::Path::new(dir).join("log")).unwrap_or_else(|e| die(&format!("--blob-dir log: {e}")));
+        let mut intake = bundler_core::intake::Intake::new(Arc::new(store), Arc::new(log));
+        intake.max_lag = num("intake-max-lag", 4096).max(1);
+        eprintln!("arrival path: blob store {dir}, {} bytes at most, intake busy at planner lag {}", num("blob-max-bytes", 8 << 30), intake.max_lag);
+        api = api.with_intake(Arc::new(intake));
+    }
+    let api = Arc::new(api);
     // Wallets submit transfers and deposits here (`submittransfer`); the node checks each one
     // (`yugen_checktransfer`) on the server's threads, `--checks` at once (decision record
     // yugen-bundler-first rules 2 and 3).
@@ -148,6 +161,17 @@ fn main() {
             ban: num("bad-proof-ban", d.ban as u64) as usize,
             ban_total: num("bad-proof-ban-total", d.ban_total as u64) as usize,
             window: Duration::from_secs(num("bad-proof-window-s", d.window.as_secs())),
+            ..d
+        });
+    }
+    // Deferred System B (docs/arrival-path.md §4): admitted on the cheap checks and System A, the
+    // System B check behind, no delivery until it passes. Off by default.
+    if o.contains_key("defer-b") {
+        let d = bundler_node::serve::DeferB::default();
+        fed.defer_b = Some(bundler_node::serve::DeferB {
+            workers: (num("b-checks", d.workers as u64) as usize).max(1),
+            timeout: Duration::from_secs(num("b-timeout-s", d.timeout.as_secs()).max(1)),
+            max_pending: num("b-pending-max", d.max_pending as u64) as usize,
             ..d
         });
     }
@@ -218,6 +242,17 @@ fn main() {
                 }
                 for l in &st.log {
                     eprintln!("{l}");
+                }
+                // The arrival path's lag per stage: planner (log events not yet committed) and the
+                // deferred System B checks waiting.
+                if let Some(i) = api.intake() {
+                    let st = i.stats();
+                    let lag = i.log.lag(bundler_core::intake::PLANNER);
+                    if lag > 0 || fed.b_pending() > 0 || st.busy > 0 {
+                        eprintln!("arrival: planner_lag {lag} b_pending {} staged {} busy {} to_planner_ms_avg {:.2} max {:.2} blobs {} blob_bytes {}", fed.b_pending(), st.staged, st.busy, st.to_planner_us as f64 / st.planned.max(1) as f64 / 1000.0, st.to_planner_max_us as f64 / 1000.0, i.store.usage().blobs, i.store.usage().bytes);
+                    }
+                } else if fed.b_pending() > 0 {
+                    eprintln!("arrival: b_pending {}", fed.b_pending());
                 }
                 for (r, res) in &st.delivered {
                     eprintln!("bundle {} -> {:?}", r.iter().map(|b| format!("{b:02x}")).collect::<String>(), res);

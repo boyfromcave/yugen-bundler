@@ -1,6 +1,6 @@
 //! The miner-facing service of the sidecar and its wallet-proof policy (decision C-32).
 
-use crate::node::{Checks, NodeRpc};
+use crate::node::{Checks, NodeRpc, PassCtx};
 use crate::rpc::RpcError;
 use crate::tx::{self, TxError};
 use bundler_core::api::{admit_reason, CoreApi};
@@ -40,6 +40,11 @@ impl<T> DepositCheck for NodeVerifiedWallet<T> {
     fn deposit_ok(&self, _: &Transfer, vin: &[DepositInput], _: &[u8]) -> bool {
         !vin.is_empty()
     }
+}
+
+/// SHA-256 of a proof (the blob key and the node's `proof_sha256`).
+fn sha256(b: &[u8]) -> B32 {
+    bundler_core::blob::blob_key(b)
 }
 
 /// The source tag of transfers wallets submitted to this bundler (`submittransfer`).
@@ -86,6 +91,49 @@ pub struct NodeFed<V, N> {
     /// The credential name the credentialed listener's submissions are charged to.
     pub credential: String,
     af: (Mutex<AfState>, Condvar),
+    /// Deferred System B (docs/arrival-path.md §4): `None` (the default), both wallet proofs pass
+    /// before a transfer reaches the planner, as before.
+    pub defer_b: Option<DeferB>,
+    db: (Mutex<VecDeque<BJob>>, Condvar),
+}
+
+/// Deferred System B settings (docs/arrival-path.md §4): a transfer reaches the planner after the
+/// node's cheap checks and its System A check; its System B check runs in the background and its
+/// verdict arrives later. Penalties use the admit-first thresholds ([`AdmitFirst`]'s defaults
+/// when admit-first is off): a client on probation gets the full check before admission, a banned
+/// one is answered `busy`.
+#[derive(Clone, Debug)]
+pub struct DeferB {
+    /// Background System B checks at once (`--b-checks`).
+    pub workers: usize,
+    /// A verdict not reached within this (node busy, unreachable) is a fail: never a pass.
+    pub timeout: Duration,
+    /// Wait before asking again after `busy`.
+    pub retry: Duration,
+    /// Transfers waiting for their System B verdict at most; more are checked in full first.
+    pub max_pending: usize,
+}
+
+impl Default for DeferB {
+    fn default() -> Self {
+        Self { workers: 2, timeout: Duration::from_secs(30), retry: Duration::from_millis(200), max_pending: 1024 }
+    }
+}
+
+/// A transfer waiting for its deferred System B verdict.
+struct BJob {
+    key: Key,
+    /// The System B proof's digest (`proof_hash(2, ..)`): the verdict names it.
+    proof_b: B32,
+    /// SHA-256 of the two proofs held (the blob keys): every pass must name these bytes.
+    sha: [B32; 2],
+    /// The System A pass this job's System B pass must combine with.
+    a_ctx: PassCtx,
+    raw: Vec<u8>,
+    route: &'static str,
+    who: String,
+    since: Instant,
+    next_try: Instant,
 }
 
 /// Admit-first settings (docs/admit-first.md).
@@ -182,7 +230,7 @@ pub const REFUSED_TTL: Duration = Duration::from_secs(600);
 
 impl<V, N> NodeFed<V, N> {
     pub fn new(api: Arc<CoreApi<V>>, node: N) -> Self {
-        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch_check_timeout: BATCH_CHECK_TIMEOUT, batch: Default::default(), refused: Mutex::default(), admit_first: None, credential: "auth".into(), af: Default::default() }
+        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch_check_timeout: BATCH_CHECK_TIMEOUT, batch: Default::default(), refused: Mutex::default(), admit_first: None, credential: "auth".into(), af: Default::default(), defer_b: None, db: Default::default() }
     }
 
     fn known_refusal(&self, key: &Key) -> Option<TransferRefusal> {
@@ -491,6 +539,19 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             slot = Some(Slot(&self.checks));
         }
         let mut verify_behind = false;
+        let mut b_behind = false;
+        let sha = [sha256(&leaf.submission.proofs.a), sha256(&leaf.submission.proofs.b)];
+        let mut a_ctx = None;
+        // Deferred System B: a client in good standing, and room among the pending verdicts.
+        let who_b = if self.defer_b.is_some() && first.is_none() { Some(cred.map(str::to_string).unwrap_or_else(|| self.client_id())) } else { None };
+        let defer = match (&self.defer_b, &who_b) {
+            (Some(d), Some(w)) => match self.standing(w) {
+                Standing::Banned => return reply(nf1, false, Some(TransferRefusal::Busy)),
+                Standing::Probation => false,
+                Standing::Good => self.db.0.lock().unwrap().len() < d.max_pending,
+            },
+            _ => false,
+        };
         // A batch item's deadline covers its slot wait and the node check, cheap or full.
         let left = timeout.map(|t| t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()));
         let checked = match (first, left) {
@@ -505,6 +566,25 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                     verify_behind = echo == Some(Checks::Cheap);
                     n
                 })
+            }
+            (None, left) if defer => {
+                // Cheap checks and System A now; System B behind (docs/arrival-path.md §4). A node
+                // without the split mode ran something else: then the full check, as before.
+                let l = left.flatten().unwrap_or(crate::node::CHECK_TRANSFER_TIMEOUT);
+                match self.node.check_transfer_bound(&raw, name, Checks::ProofA, l) {
+                    // A System A pass bound to these bytes: System B behind. Without the binding
+                    // (an older node) or for other bytes: the full check now.
+                    Ok((n, Some(Checks::ProofA), Some(c))) if c.proof_sha256[0] == Some(sha[0]) => {
+                        b_behind = true;
+                        a_ctx = Some(c);
+                        Ok(n)
+                    }
+                    Ok((n, None | Some(Checks::Proofs), _)) => Ok(n),
+                    Ok(_) => self.node.check_transfer_within(&raw, name, l.saturating_sub(started.elapsed()).max(Duration::from_millis(1))),
+                    // A node that refuses the mode value itself: the full check.
+                    Err(RpcError::Node(_, m)) if m.contains("checks") => self.node.check_transfer_within(&raw, name, l.saturating_sub(started.elapsed()).max(Duration::from_millis(1))),
+                    Err(e) => Err(e),
+                }
             }
             (None, Some(Some(l))) => self.node.check_transfer_within(&raw, name, l),
             (None, None) => self.node.check_transfer(&raw, name),
@@ -537,12 +617,20 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             }
             Err(_) => return reply(nf1, false, Some(TransferRefusal::Busy)),
         }
-        let r = self.api.with(|b, now| {
-            let r = b.submit_transfer(now, leaf.submission, FROM_WALLET);
-            b.poll(now);
-            r
-        });
-        reply(nf1, r.accepted(), admit_reason(r.outcome))
+        // Into the core, or through the intake's blob store and queue when one is set
+        // (docs/arrival-path.md §3); a full intake answers `busy`.
+        let proof_b = bundler_core::statement::proof_hash(2, &leaf.submission.proofs.b);
+        match self.api.admit_with(leaf.submission, FROM_WALLET, b_behind) {
+            Ok(r) => {
+                if b_behind && matches!(r.outcome, bundler_core::Admit::Accepted { .. }) {
+                    let now = Instant::now();
+                    self.db.0.lock().unwrap().push_back(BJob { key, proof_b, sha, a_ctx: a_ctx.expect("a bound System A pass"), raw, route: name, who: who_b.unwrap_or_default(), since: now, next_try: now });
+                    self.db.1.notify_one();
+                }
+                reply(nf1, r.accepted(), admit_reason(r.outcome))
+            }
+            Err(_) => reply(nf1, false, Some(TransferRefusal::Busy)),
+        }
     }
 }
 
@@ -588,7 +676,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     /// A client's standing from its bad-proof verdicts within the window: its own (probation, ban),
     /// and its credential's total across every client (ban at `ban_total`).
     pub fn standing(&self, who: &str) -> Standing {
-        let Some(af) = &self.admit_first else { return Standing::Good };
+        let thresholds = self.admit_first.clone().or_else(|| self.defer_b.as_ref().map(|_| AdmitFirst::default()));
+        let Some(af) = &thresholds else { return Standing::Good };
         let mut st = self.af.0.lock().unwrap();
         let mut live = |k: &str| -> usize {
             let Some(q) = st.strikes.get_mut(k) else { return 0 };
@@ -633,6 +722,104 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             let me = self.clone();
             std::thread::spawn(move || me.verify_loop());
         }
+        for _ in 0..self.defer_b.as_ref().map_or(0, |d| d.workers.max(1)) {
+            let me = self.clone();
+            std::thread::spawn(move || me.b_loop());
+        }
+    }
+
+    /// Transfers in the core waiting for their deferred System B verdict.
+    pub fn b_pending(&self) -> usize {
+        self.db.0.lock().unwrap().len()
+    }
+
+    fn b_loop(&self) {
+        let d = self.defer_b.clone().unwrap_or_default();
+        loop {
+            let job = {
+                let (m, cv) = &self.db;
+                let mut q = m.lock().unwrap();
+                loop {
+                    let now = Instant::now();
+                    if let Some(i) = q.iter().position(|j| j.next_try <= now) {
+                        break q.remove(i).unwrap();
+                    }
+                    q = cv.wait_timeout(q, Duration::from_millis(100)).unwrap().0;
+                }
+            };
+            self.b_check(&d, job);
+        }
+    }
+
+    /// One deferred System B check, and its verdict to the planner.
+    fn b_check(&self, d: &DeferB, mut job: BJob) {
+        let left = d.timeout.checked_sub(job.since.elapsed()).filter(|l| !l.is_zero());
+        let r = match left {
+            Some(l) => self.combined_b(&job, l),
+            None => Err(RpcError::Io("deadline".into())),
+        };
+        // (pass, a verdict on the bytes): a timeout fails the transfer but is no verdict on its proof.
+        let (pass, verdict) = match r {
+            Ok(true) => (true, true),
+            // A verdict on the proof: the bytes are refused for good and the sender charged.
+            Err(RpcError::Node(code, m)) if refusal_of(code, &m) == TransferRefusal::BadProof => (false, true),
+            // Refused for another reason (anchor out of the window, a nullifier spent meanwhile):
+            // evicted, but no verdict on the proof and no charge.
+            Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => (false, false),
+            // Busy, unreachable, or an answer that is no verdict: again until the deadline.
+            _ if job.since.elapsed() < d.timeout => {
+                job.next_try = Instant::now() + d.retry;
+                self.db.0.lock().unwrap().push_back(job);
+                return;
+            }
+            // Not checked in time: never a pass. The transfer is evicted; the sender is not charged,
+            // so a slow or unreachable node never bans honest senders.
+            _ => (false, false),
+        };
+        if !pass && !verdict {
+            self.af.0.lock().unwrap().record_drop(job.key.0, WireDrop::Expired);
+        }
+        if !pass && verdict {
+            // These bytes are refused for good, and the sender is charged as for a bad proof.
+            self.remember_refusal(job.key, TransferRefusal::BadProof);
+            let mut st = self.af.0.lock().unwrap();
+            self.strike(&mut st, &job.who);
+            st.record_drop(job.key.0, WireDrop::BadProof);
+        }
+        self.api.b_verdict(&job.key.0, &job.proof_b, pass);
+    }
+
+    /// System B for a deferred job, combined with its System A pass only under the binding rule
+    /// (docs/arrival-path.md §4): both passes name the bytes held, and agree on txid, anchor height,
+    /// registry root, tip height and tip hash. A System B pass at another tip re-runs System A at
+    /// that tip; anything else that does not bind falls back to the combined "proofs" check.
+    /// `Ok(false)`: no combinable pass (a retry); a refusal is `Err(Node)`.
+    fn combined_b(&self, job: &BJob, left: Duration) -> Result<bool, RpcError> {
+        let started = Instant::now();
+        let rest = || left.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
+        let (_, echo, b) = self.node.check_transfer_bound(&job.raw, job.route, Checks::ProofB, left)?;
+        let held = |c: &PassCtx, i: usize| c.proof_sha256[i] == Some(job.sha[i]);
+        if let (Some(Checks::ProofB), Some(b)) = (echo, b.as_ref()) {
+            if held(b, 1) && b.binds(&job.a_ctx) {
+                return Ok(true);
+            }
+            if held(b, 1) && b.txid == job.a_ctx.txid {
+                // The tip moved between the passes: System A again, at the System B pass's tip.
+                if let Ok((_, Some(Checks::ProofA), Some(a))) = self.node.check_transfer_bound(&job.raw, job.route, Checks::ProofA, rest()) {
+                    if held(&a, 0) && a.binds(b) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        // Never inferred from the parts: one combined check of both proofs.
+        let (_, echo, c) = self.node.check_transfer_bound(&job.raw, job.route, Checks::Proofs, rest())?;
+        Ok(match (echo, c) {
+            (Some(Checks::Proofs), Some(c)) => held(&c, 0) && held(&c, 1),
+            // A node without the binding fields: its combined pass, as before.
+            (Some(Checks::Proofs), None) => true,
+            _ => false,
+        })
     }
 
     fn verify_loop(&self) {
@@ -666,7 +853,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     fn verified(&self, key: Key, r: Result<(B32, Option<Checks>), RpcError>) {
         let af = self.admit_first.clone().unwrap_or_default();
         let nf1 = key.0;
-        let verdict = match r {
+        let mut verdict = match r {
             Ok((_, Some(Checks::Proofs))) => None,
             // No proofs verdict: asked again until `give_up`, never handed to the core.
             Ok(_) => Some(TransferRefusal::Busy),
@@ -685,11 +872,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             // so `verifying()` and `gettransferstatus` never see it in neither place.
             let Some(sub) = st.items.get(&key).map(|v| v.leaf.submission.clone()) else { return };
             drop(st);
-            r_core = Some(self.api.with(|b, now| {
-                let r = b.submit_transfer(now, sub, FROM_WALLET);
-                b.poll(now);
-                r
-            }));
+            match self.api.admit(sub, FROM_WALLET) {
+                Ok(r) => r_core = Some(r),
+                // A full intake: asked again after `retry`, as a busy node is.
+                Err(_) => verdict = Some(TransferRefusal::Busy),
+            }
             st = self.af.0.lock().unwrap();
         }
         let Some(mut v) = st.items.remove(&key) else { return };

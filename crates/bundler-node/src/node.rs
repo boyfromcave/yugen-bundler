@@ -72,6 +72,12 @@ pub trait NodeRpc {
     fn check_transfer_mode(&self, tx: &[u8], route: &str, _checks: Checks) -> Result<(B32, Option<Checks>), RpcError> {
         self.check_transfer(tx, route).map(|nf1| (nf1, None))
     }
+    /// [`NodeRpc::check_transfer_mode_within`] with the pass's binding (ycash6 `yugen_checktransfer`
+    /// fields `txid`, `proof_sha256`, `anchor_height`, `reg_root`, `tip_height`, `tip_hash`), `None`
+    /// when the node returned none. The default returns none.
+    fn check_transfer_bound(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>, Option<PassCtx>), RpcError> {
+        self.check_transfer_mode_within(tx, route, checks, timeout).map(|(n, e)| (n, e, None))
+    }
     /// [`NodeRpc::check_transfer_mode`] with its own deadline (a batch item's remaining time).
     fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, _timeout: std::time::Duration) -> Result<(B32, Option<Checks>), RpcError> {
         self.check_transfer_mode(tx, route, checks)
@@ -83,12 +89,57 @@ pub trait NodeRpc {
     }
 }
 
+/// What a proof pass was bound to: the transaction, the bytes of each proof the call verified, and
+/// the chain context it was checked in (docs/arrival-path.md §4). Two passes combine only when
+/// [`PassCtx::binds`] holds and each one's proof digest is the digest of the bytes held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassCtx {
+    /// As the node sends it (display order); compared, never interpreted.
+    pub txid: B32,
+    /// SHA-256 of the System A and System B proofs the call verified (`None`: not run).
+    pub proof_sha256: [Option<B32>; 2],
+    pub anchor_height: u32,
+    pub reg_root: B32,
+    pub tip_height: u32,
+    pub tip_hash: B32,
+}
+
+impl PassCtx {
+    /// Same transaction, anchor, registry root and tip.
+    pub fn binds(&self, o: &PassCtx) -> bool {
+        self.txid == o.txid && self.anchor_height == o.anchor_height && self.reg_root == o.reg_root && self.tip_height == o.tip_height && self.tip_hash == o.tip_hash
+    }
+    fn parse(v: &Value) -> Option<PassCtx> {
+        let h = |x: &Value| hexv::<32>(x);
+        Some(PassCtx {
+            txid: h(&v["txid"])?,
+            proof_sha256: [h(&v["proof_sha256"]["a"]), h(&v["proof_sha256"]["b"])],
+            anchor_height: u32::try_from(v["anchor_height"].as_u64()?).ok()?,
+            reg_root: h(&v["reg_root"])?,
+            tip_height: u32::try_from(v["tip_height"].as_u64()?).ok()?,
+            tip_hash: h(&v["tip_hash"])?,
+        })
+    }
+}
+
 /// What a `yugen_checktransfer` call runs (docs/admit-first.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checks {
     Cheap,
     Proofs,
+    /// The cheap checks and the System A wallet proof only (deferred System B,
+    /// docs/arrival-path.md §4). A node without the mode answers another echo (or none); the
+    /// caller then falls back to `Proofs`.
+    ProofA,
+    /// The System B wallet proof only (the deferred check).
+    ProofB,
 }
+
+/// The `"checks"` values of the node's split proof checks (ycash6 `yugen_checktransfer`, "proof-a"
+/// and "proof-b"). The node answers `"systems"`, the proofs that call verified; a pass counts only
+/// for the systems listed, never inferred from the mode sent.
+pub const CHECK_MODE_A: &str = "proof-a";
+pub const CHECK_MODE_B: &str = "proof-b";
 
 /// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
 pub struct Ycashd(pub Client, pub u32);
@@ -186,9 +237,15 @@ impl NodeRpc for Ycashd {
     }
 
     fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>), RpcError> {
+        self.check_transfer_bound(tx, route, checks, timeout).map(|(n, e, _)| (n, e))
+    }
+
+    fn check_transfer_bound(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>, Option<PassCtx>), RpcError> {
         let mode = match checks {
             Checks::Cheap => "cheap",
             Checks::Proofs => "proofs",
+            Checks::ProofA => CHECK_MODE_A,
+            Checks::ProofB => CHECK_MODE_B,
         };
         let c = Client { timeout, ..self.0.clone() };
         let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route, "checks": mode}]))?;
@@ -196,12 +253,24 @@ impl NodeRpc for Ycashd {
             return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
         }
         let nf1 = hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))?;
-        let echo = match v["checks"].as_str() {
-            Some("cheap") => Some(Checks::Cheap),
-            Some("proofs") => Some(Checks::Proofs),
-            _ => None,
+        // What was verified: the node's `"systems"` when it sends them, its `"checks"` echo otherwise.
+        let echo = match v["systems"].as_array() {
+            Some(sys) => {
+                let has = |x: &str| sys.iter().any(|s| s.as_str() == Some(x));
+                match (has("a"), has("b")) {
+                    (true, true) => Some(Checks::Proofs),
+                    (true, false) => Some(Checks::ProofA),
+                    (false, true) => Some(Checks::ProofB),
+                    (false, false) => Some(Checks::Cheap),
+                }
+            }
+            None => match v["checks"].as_str() {
+                Some("cheap") => Some(Checks::Cheap),
+                Some("proofs") => Some(Checks::Proofs),
+                _ => None,
+            },
         };
-        Ok((nf1, echo))
+        Ok((nf1, echo, PassCtx::parse(&v)))
     }
 
     fn coin_unspent(&self, txid: &[u8; 32], index: u32) -> Result<bool, RpcError> {

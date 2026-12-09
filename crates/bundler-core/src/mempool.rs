@@ -22,6 +22,70 @@ impl WalletProofs {
     }
 }
 
+/// Wallet proofs held in the blob store (docs/arrival-path.md §3): their keys (SHA-256 of the
+/// bytes) and lengths. The planner and the lease path read only these; a prover's input download
+/// reads the bytes from the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredProofs {
+    pub a: crate::blob::BlobKey,
+    pub b: crate::blob::BlobKey,
+    pub len: [u64; 2],
+}
+
+/// An entry's wallet proofs: in memory (every route as before), or in the blob store (the intake).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldProofs {
+    Inline(WalletProofs),
+    Stored(StoredProofs),
+}
+
+impl HeldProofs {
+    /// The proofs' lengths, wherever they are held.
+    pub fn bytes(&self) -> u64 {
+        match self {
+            HeldProofs::Inline(p) => p.bytes(),
+            HeldProofs::Stored(s) => s.len[0] + s.len[1],
+        }
+    }
+    /// Bytes this entry keeps in memory for its proofs.
+    pub fn resident(&self) -> u64 {
+        match self {
+            HeldProofs::Inline(p) => p.bytes(),
+            HeldProofs::Stored(_) => 0,
+        }
+    }
+}
+
+/// The small record an intake hands the planner (docs/arrival-path.md §3): everything the core
+/// needs to admit, plan and lease a transfer, with its wallet proofs by key. The intake that made it
+/// has checked the proofs (the node's `yugen_checktransfer`); the core does not check them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRecord {
+    /// The transfer in the encoding of §7.1.
+    pub transfer: Vec<u8>,
+    pub vout: Option<Vec<u8>>,
+    pub vin: Vec<DepositInput>,
+    /// The statement digests of the two proofs (`statement::proof_hash`), computed at intake.
+    pub proof_hash: [B32; 2],
+    pub stored: StoredProofs,
+}
+
+/// Wallet proofs as admission receives them.
+enum ProofsIn {
+    Bytes(WalletProofs),
+    /// Checked by the intake that stored them.
+    Checked([B32; 2], StoredProofs),
+}
+
+impl ProofsIn {
+    fn len(&self) -> [u64; 2] {
+        match self {
+            ProofsIn::Bytes(p) => [p.a.len() as u64, p.b.len() as u64],
+            ProofsIn::Checked(_, s) => s.len,
+        }
+    }
+}
+
 /// A transfer as submitted: the pending-transfer object `ptx` (bundle route) or a leaf transfer
 /// taken out of its transaction by the node.
 #[derive(Clone, Debug)]
@@ -104,7 +168,7 @@ pub struct Entry {
     pub lpi: B32,
     pub proof_hash: [B32; 2],
     /// Dropped once a proven live sub-bundle covers the transfer (TP-1 retention).
-    pub proofs: Option<WalletProofs>,
+    pub proofs: Option<HeldProofs>,
     pub received_ms: Ms,
     pub received_height: u32,
     pub order_key: B32,
@@ -133,7 +197,7 @@ pub struct Mempool {
     /// Nullifiers spent on chain since the cache horizon: nullifier -> height.
     pub spent: BTreeMap<Nf, u32>,
     /// Wallet proofs dropped from entries, kept for the reorg cache, oldest first.
-    pub proof_cache: VecDeque<(u32, Nf, WalletProofs)>,
+    pub proof_cache: VecDeque<(u32, Nf, HeldProofs)>,
     pub proof_cache_bytes: u64,
     pub stats: MempoolStats,
 }
@@ -146,6 +210,13 @@ pub struct MempoolStats {
     pub expired: u64,
     pub wallet_proofs_verified: u64,
     pub proofs_dropped: u64,
+}
+
+/// A submission's record part (its proofs travel separately).
+struct SubmissionParts {
+    transfer: Vec<u8>,
+    vout: Option<Vec<u8>>,
+    vin: Vec<DepositInput>,
 }
 
 /// What admission decided beyond the result, for the caller's events.
@@ -184,6 +255,19 @@ impl Mempool {
     /// Admission (TP-1): decode, the fee check first, the conflict rule, then both wallet proofs.
     /// On a plain node (`node_bundle` false) the proofs are checked and not stored.
     pub fn submit<V: ProofVerifier + DepositCheck>(&mut self, cfg: &Config, chain: &ChainState, v: &V, now: Ms, s: Submission) -> Admitted {
+        self.admit(cfg, chain, v, now, s.transfer, s.vout, s.vin, ProofsIn::Bytes(s.proofs))
+    }
+
+    /// Admission of an intake's record (docs/arrival-path.md §3): every check of [`Self::submit`]
+    /// but the two wallet proofs, which the intake checked; the entry holds them by key.
+    pub fn submit_record<V: ProofVerifier + DepositCheck>(&mut self, cfg: &Config, chain: &ChainState, v: &V, now: Ms, r: TransferRecord) -> Admitted {
+        self.admit(cfg, chain, v, now, r.transfer, r.vout, r.vin, ProofsIn::Checked(r.proof_hash, r.stored))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit<V: ProofVerifier + DepositCheck>(&mut self, cfg: &Config, chain: &ChainState, v: &V, now: Ms, transfer: Vec<u8>, vout: Option<Vec<u8>>, vin: Vec<DepositInput>, proofs: ProofsIn) -> Admitted {
+        let s = SubmissionParts { transfer, vout, vin };
+        let len = proofs.len();
         let refuse = |nf1, route, r| Admitted { result: SubmitResult { nf1, route, outcome: Admit::Refused(r) }, ban: r == Refusal::BadProof };
         let (t, route, anchor) = match self.precheck(cfg, chain, &s.transfer) {
             Ok(x) => x,
@@ -209,12 +293,12 @@ impl Mempool {
         if t.value_balance != 0 && !statement::record_ok(&s.transfer, s.vout.as_deref(), &s.vin) {
             no!(Refusal::Malformed);
         }
-        if s.proofs.a.len() as u64 > consts::LEAF_PROOF_MAX_A || s.proofs.b.len() as u64 > consts::LEAF_PROOF_MAX_B {
+        if len[0] > consts::LEAF_PROOF_MAX_A || len[1] > consts::LEAF_PROOF_MAX_B {
             no!(Refusal::Malformed);
         }
         // The fee check comes first: fee class and weight are public.
         let record_bytes = s.transfer.len() as u64 + s.vout.as_ref().map_or(0, |v| v.len() as u64) + s.vin.iter().map(|i| 36 + 9 + i.script_sig.len() as u64).sum::<u64>();
-        let own_weight = Self::relay_fee(cfg, route, record_bytes, s.proofs.bytes());
+        let own_weight = Self::relay_fee(cfg, route, record_bytes, len[0] + len[1]);
         if t.fee() < own_weight {
             no!(Refusal::FeeTooLow);
         }
@@ -241,20 +325,26 @@ impl Mempool {
         if t.value_balance < 0 && !v.deposit_ok(&t, &s.vin, &vout) {
             no!(Refusal::Deposit);
         }
-        // A first, then B only if A passes (the cheaper check first).
-        self.stats.wallet_proofs_verified += 1;
-        if !v.verify_wallet(System::A, &public, &lpi, &s.proofs.a) {
-            no!(Refusal::BadProof);
-        }
-        self.stats.wallet_proofs_verified += 1;
-        if !v.verify_wallet(System::B, &public, &lpi, &s.proofs.b) {
-            no!(Refusal::BadProof);
+        // A first, then B only if A passes (the cheaper check first). An intake's record was
+        // checked where its bytes were.
+        if let ProofsIn::Bytes(p) = &proofs {
+            self.stats.wallet_proofs_verified += 1;
+            if !v.verify_wallet(System::A, &public, &lpi, &p.a) {
+                no!(Refusal::BadProof);
+            }
+            self.stats.wallet_proofs_verified += 1;
+            if !v.verify_wallet(System::B, &public, &lpi, &p.b) {
+                no!(Refusal::BadProof);
+            }
         }
         if let Some(old) = replaced {
             self.remove(&old, DropReason::Replaced, chain.tip);
             self.stats.replaced += 1;
         }
-        let proof_hash = [statement::proof_hash(1, &s.proofs.a), statement::proof_hash(2, &s.proofs.b)];
+        let (proof_hash, held) = match proofs {
+            ProofsIn::Bytes(p) => ([statement::proof_hash(1, &p.a), statement::proof_hash(2, &p.b)], HeldProofs::Inline(p)),
+            ProofsIn::Checked(h, st) => (h, HeldProofs::Stored(st)),
+        };
         let hold = cfg.node_bundle;
         let entry = Entry {
             nf1,
@@ -266,7 +356,7 @@ impl Mempool {
             anchor,
             lpi,
             proof_hash,
-            proofs: hold.then_some(s.proofs),
+            proofs: hold.then_some(held),
             received_ms: now,
             received_height: chain.tip,
             order_key: statement::order_key(&cfg.order_salt, &nf1),

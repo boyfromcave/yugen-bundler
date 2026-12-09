@@ -105,6 +105,8 @@ impl NodeRpc for ModeNode {
                 }
                 self.proofs(tx).map(|_| ([0; 32], Some(Checks::Proofs)))
             }
+            // This node has no split modes: it runs every check.
+            Checks::ProofA | Checks::ProofB => self.proofs(tx).map(|_| ([0; 32], Some(Checks::Proofs))),
         }
     }
 }
