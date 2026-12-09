@@ -67,7 +67,13 @@ core with its proofs in memory, as before).
    10 s) removes every blob no held entry or reorg-cache entry points to, past a 120 s grace.
 
 In one process the submitter runs the planner step itself right after its append, so the answer a
-wallet gets is the core's own (accepted, duplicate, conflict, ...), exactly as today.
+wallet gets is the core's own (accepted, duplicate, conflict, ...), exactly as today. If the
+planner cannot answer (the log cannot be read), the wallet is told `busy`; the record is admitted
+when it can be, and a resubmission is then `duplicate`. The core does not check the proofs of a
+record again: the intake is used only after the node's check (the node-fed bundler).
+
+A record the planner refuses has its blobs removed at once (unless a held transfer points to the
+same bytes); events the planner cannot decode (a later version) are skipped and logged.
 
 ### 3.2 Events (version 1)
 
@@ -77,7 +83,7 @@ a reader refuses a version or kind it does not know. Proof bytes never appear; o
 | Kind | Event | Fields | Written in stage 1 |
 |---|---|---|---|
 | 1 | `TransferAdmitted` | record, proof digests, blob keys and lengths, `b_unchecked`, source | yes, by the intake |
-| 2 | `BVerdict` | `nf1`, pass | yes, by the System B checker (§4) |
+| 2 | `BVerdict` | `nf1`, System B proof digest, pass | yes, by the System B checker (§4) |
 | 3 | `TransferDropped` | `nf1`, reason | defined |
 | 4 | `JobLeased` | task, miner, deadline | defined |
 | 5 | `ProofReceived` | task, miner, SHA-256 | defined |
@@ -100,7 +106,8 @@ service; an adapter to an external broker implements the same four operations.
 Delivery is at least once, so each consumer is idempotent:
 
 - planner, `TransferAdmitted`: keyed by `nf_1`; the same record again is `AlreadyHeld`.
-- planner, `BVerdict`: keyed by `nf_1`; a verdict on a transfer no longer pending changes nothing.
+- planner, `BVerdict`: keyed by `nf_1` and the System B proof digest; a verdict on a transfer no
+  longer pending, or on other bytes under the same `nf_1` (a fee replacement), changes nothing.
 - (specified) proof verdicts by task id and miner, deliveries and answers by root, blocks by
   height and hash.
 
@@ -112,8 +119,13 @@ One planner step runs at a time (read, apply, commit under one lock).
   not yet rebuild from the log. Next task: write the remaining event kinds from the core, checkpoint
   at a mined block, replay from the checkpoint into a fresh core, and test kill-and-replay in the
   simulation by comparing states (no admitted transfer lost, no root delivered twice).
-- **Retention** (`retain_from`) is implemented by both logs but not yet called: it waits for the
-  checkpoint, after which a mined or expired transfer's events may go.
+- **Retention** is interim: with no replay yet, the planner cuts the log to its committed offset
+  every 4,096 events. With replay it moves to the checkpoint, after which a mined or expired
+  transfer's events may go.
+- **Restart today.** Records appended and not yet taken by the planner survive a restart and are
+  admitted after it, except those whose System B check was still running (deferred System B): that
+  check died with the process, so they are not admitted and their blobs are swept; the wallet
+  resubmits. Transfers the planner already held are lost from memory on a restart, as before.
 - **Separate intake processes.** What must still change: the answer to the wallet becomes
   "accepted, pending" (the planner's refusal is then read with `gettransferstatus`); the blob store
   and the log must be shared (a network store and a log adapter); the refused-bytes cache, the
@@ -129,7 +141,7 @@ One planner step runs at a time (read, apply, commit under one lock).
 The planner's lag is `head - committed("planner")`. An intake refuses a new transfer as `busy`
 when the lag is at `--intake-max-lag` (4096) or the blob store is full (`--blob-max-bytes`,
 8 GiB), before it stores anything. An event once appended is durable, so a transfer that was
-accepted is never dropped by the hand-off. The daemon's `arrival:` line reports `planner_lag`,
+accepted is never dropped by the hand-off while the process lives (restart: §3.4). The daemon's `arrival:` line reports `planner_lag`,
 `b_pending`, `busy`, the time from append to planner (average and maximum) and the store's use.
 
 ## 4. Deferred System B (`--defer-b`)
@@ -149,12 +161,16 @@ jobs start beside the check.
 
 **Verdicts** reach the planner as `BVerdict` events (or directly without an intake):
 - pass: nothing changes; the transfer may be delivered.
-- fail, or no verdict within `--b-timeout-s` (30 s; a timeout is never a pass): the transfer is
+- fail: the transfer is
   evicted (`DropReason::BadProof`), every node holding it and every node above dies, their jobs are
   cancelled, the other transfers are planned again; the transaction's bytes are refused for good
-  (the refused-bytes cache); the sender gets a bad-proof strike. Note: a timeout caused by an
-  overloaded node also strikes the sender, as specified; keep `--b-timeout-s` well above the
-  node's System B time under load.
+  (the refused-bytes cache); the sender gets a bad-proof strike.
+- no verdict within `--b-timeout-s`: never a pass, so the transfer is evicted the same way, but it
+  is not a verdict on the proof: the bytes are not refused for good and the sender is not charged,
+  so a slow or unreachable node never puts honest senders on probation. (Decision taken against
+  the first brief, which charged timeouts too; both reviews flagged the outage case.)
+- verdicts name the System B proof's digest, so a fee replacement under the same `nf_1` is never
+  evicted by its predecessor's verdict; a replaced or dropped transfer leaves the pending set.
 
 **What a prover does with a bad System B leaf.** A System A job is handed only `leaf{i}.a` and
 is unaffected. A level-0 System B internal job verifies the leaf proofs in-circuit; with a bad one
