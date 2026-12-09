@@ -88,7 +88,19 @@ pub trait NodeRpc {
 pub enum Checks {
     Cheap,
     Proofs,
+    /// The cheap checks and the System A wallet proof only (deferred System B,
+    /// docs/arrival-path.md §4). A node without the mode answers another echo (or none); the
+    /// caller then falls back to `Proofs`.
+    ProofA,
+    /// The System B wallet proof only (the deferred check).
+    ProofB,
 }
+
+/// The `"checks"` values of the node's split proof checks (ycash6 `yugen_checktransfer`, "proof-a"
+/// and "proof-b"). The node answers `"systems"`, the proofs that call verified; a pass counts only
+/// for the systems listed, never inferred from the mode sent.
+pub const CHECK_MODE_A: &str = "proof-a";
+pub const CHECK_MODE_B: &str = "proof-b";
 
 /// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
 pub struct Ycashd(pub Client, pub u32);
@@ -189,6 +201,8 @@ impl NodeRpc for Ycashd {
         let mode = match checks {
             Checks::Cheap => "cheap",
             Checks::Proofs => "proofs",
+            Checks::ProofA => CHECK_MODE_A,
+            Checks::ProofB => CHECK_MODE_B,
         };
         let c = Client { timeout, ..self.0.clone() };
         let v = c.call("yugen_checktransfer", json!([{"tx": hex::encode(tx), "route": route, "checks": mode}]))?;
@@ -196,10 +210,22 @@ impl NodeRpc for Ycashd {
             return Err(RpcError::Node(0, v["reason"].as_str().unwrap_or("refused").to_string()));
         }
         let nf1 = hexv(&v["nf1"]).ok_or_else(|| bad("nf1"))?;
-        let echo = match v["checks"].as_str() {
-            Some("cheap") => Some(Checks::Cheap),
-            Some("proofs") => Some(Checks::Proofs),
-            _ => None,
+        // What was verified: the node's `"systems"` when it sends them, its `"checks"` echo otherwise.
+        let echo = match v["systems"].as_array() {
+            Some(sys) => {
+                let has = |x: &str| sys.iter().any(|s| s.as_str() == Some(x));
+                match (has("a"), has("b")) {
+                    (true, true) => Some(Checks::Proofs),
+                    (true, false) => Some(Checks::ProofA),
+                    (false, true) => Some(Checks::ProofB),
+                    (false, false) => Some(Checks::Cheap),
+                }
+            }
+            None => match v["checks"].as_str() {
+                Some("cheap") => Some(Checks::Cheap),
+                Some("proofs") => Some(Checks::Proofs),
+                _ => None,
+            },
         };
         Ok((nf1, echo))
     }

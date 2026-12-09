@@ -240,6 +240,10 @@ pub struct Bundler<V> {
     /// Stage timing lines for the owner to print (`drain_log`).
     pub timing: crate::timing::TimingLog,
     relayed: Option<(B32, u64, Ms)>,
+    /// Transfers admitted after their System B wallet proof's check started and before its
+    /// verdict (deferred System B, docs/arrival-path.md §4). Invariant: no bundle holding one of
+    /// these is ever offered for delivery ([`Self::candidate_of`], [`Self::relay_decision`]).
+    pub b_pending: std::collections::BTreeSet<Nf>,
     events: Vec<Event>,
     /// Notices to miners about their leases (C-28), drained by the owner.
     notices: Vec<Notice>,
@@ -302,6 +306,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             last_plan: None,
             timing: Default::default(),
             relayed: None,
+            b_pending: Default::default(),
             events: Vec::new(),
             notices: Vec::new(),
             outbox: Vec::new(),
@@ -799,6 +804,37 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     pub fn submit_transfer(&mut self, now: Ms, s: Submission, from: Source) -> SubmitResult {
         let cfg = self.cfg.clone();
         let a = self.mempool.submit(&cfg, &self.chain, &self.v, now, s);
+        self.admitted(now, a, from)
+    }
+
+    /// Whether a node holds a transfer still waiting for its System B verdict.
+    fn awaits_b(&self, n: &BNode) -> bool {
+        !self.b_pending.is_empty() && n.leaves.iter().any(|l| self.b_pending.contains(&l.nf1))
+    }
+
+    /// The deferred System B verdict on `nf1` (docs/arrival-path.md §4). A pass releases it for
+    /// delivery; a fail (or a timeout, never taken as a pass) evicts it: every node holding it and
+    /// every node above dies, their jobs are cancelled, the other transfers are bundled again.
+    /// Idempotent: a verdict on a transfer not pending changes nothing. Returns whether it evicted.
+    pub fn b_verdict(&mut self, now: Ms, nf1: &Nf, pass: bool) -> bool {
+        if !self.b_pending.remove(nf1) {
+            return false;
+        }
+        if pass {
+            return false;
+        }
+        self.drop_transfer(now, nf1, DropReason::BadProof)
+    }
+
+    /// An intake's record (docs/arrival-path.md §3): admitted as [`Self::submit_transfer`] admits,
+    /// its wallet proofs held in the blob store by key.
+    pub fn submit_record(&mut self, now: Ms, r: crate::mempool::TransferRecord, from: Source) -> SubmitResult {
+        let cfg = self.cfg.clone();
+        let a = self.mempool.submit_record(&cfg, &self.chain, &self.v, now, r);
+        self.admitted(now, a, from)
+    }
+
+    fn admitted(&mut self, now: Ms, a: crate::mempool::Admitted, from: Source) -> SubmitResult {
         if a.ban {
             self.events.push(Event::Ban { source: from });
         }
@@ -2790,6 +2826,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
 
     fn candidate_of(&self, id: NodeId) -> Option<Candidate> {
         let n = self.nodes.get(&id)?;
+        if self.awaits_b(n) {
+            return None;
+        }
         n.bound.as_ref()?;
         let tree = &n.bound.as_ref().unwrap().tree;
         let (pa, pb) = (n.proof_a.clone().unwrap_or_default(), n.proof_b.clone().unwrap_or_default());
@@ -2824,6 +2863,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// relayed at once; a later one at most once a block interval, or when its fees grew by `CAP_GAIN`.
     pub fn relay_decision(&mut self, now: Ms) -> Option<Candidate> {
         let n = &self.nodes[&self.candidate?];
+        // Never relayed while a transfer in it lacks its System B verdict (docs/arrival-path.md §4).
+        if self.awaits_b(n) {
+            return None;
+        }
         let (root, fees) = (n.bound.as_ref().unwrap().digest, n.live_fees);
         // The dead-weight rule (plan §7): a bundle whose applied share is under half is not relayed.
         if n.live * 2 < n.leaves.len() as u32 {

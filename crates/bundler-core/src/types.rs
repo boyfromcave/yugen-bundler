@@ -47,6 +47,9 @@ pub enum DropReason {
     AnchorLost,
     /// `auth_mode` changed (§15.8): the wallet proofs are for the old mode.
     ModeChange,
+    /// Its System B wallet proof failed (or was not checked in time) after it was admitted on its
+    /// System A check (deferred System B, docs/arrival-path.md §4).
+    BadProof,
 }
 
 /// `gettransferstatus` (TP-2).

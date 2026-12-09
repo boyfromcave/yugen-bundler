@@ -86,6 +86,43 @@ pub struct NodeFed<V, N> {
     /// The credential name the credentialed listener's submissions are charged to.
     pub credential: String,
     af: (Mutex<AfState>, Condvar),
+    /// Deferred System B (docs/arrival-path.md §4): `None` (the default), both wallet proofs pass
+    /// before a transfer reaches the planner, as before.
+    pub defer_b: Option<DeferB>,
+    db: (Mutex<VecDeque<BJob>>, Condvar),
+}
+
+/// Deferred System B settings (docs/arrival-path.md §4): a transfer reaches the planner after the
+/// node's cheap checks and its System A check; its System B check runs in the background and its
+/// verdict arrives later. Penalties use the admit-first thresholds ([`AdmitFirst`]'s defaults
+/// when admit-first is off): a client on probation gets the full check before admission, a banned
+/// one is answered `busy`.
+#[derive(Clone, Debug)]
+pub struct DeferB {
+    /// Background System B checks at once (`--b-checks`).
+    pub workers: usize,
+    /// A verdict not reached within this (node busy, unreachable) is a fail: never a pass.
+    pub timeout: Duration,
+    /// Wait before asking again after `busy`.
+    pub retry: Duration,
+    /// Transfers waiting for their System B verdict at most; more are checked in full first.
+    pub max_pending: usize,
+}
+
+impl Default for DeferB {
+    fn default() -> Self {
+        Self { workers: 2, timeout: Duration::from_secs(30), retry: Duration::from_millis(200), max_pending: 1024 }
+    }
+}
+
+/// A transfer waiting for its deferred System B verdict.
+struct BJob {
+    key: Key,
+    raw: Vec<u8>,
+    route: &'static str,
+    who: String,
+    since: Instant,
+    next_try: Instant,
 }
 
 /// Admit-first settings (docs/admit-first.md).
@@ -182,7 +219,7 @@ pub const REFUSED_TTL: Duration = Duration::from_secs(600);
 
 impl<V, N> NodeFed<V, N> {
     pub fn new(api: Arc<CoreApi<V>>, node: N) -> Self {
-        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch_check_timeout: BATCH_CHECK_TIMEOUT, batch: Default::default(), refused: Mutex::default(), admit_first: None, credential: "auth".into(), af: Default::default() }
+        Self { api, node, max_checks: CHECKS_AT_ONCE, checks: AtomicUsize::new(0), batch_checks: BATCH_CHECKS_AT_ONCE, batch_check_timeout: BATCH_CHECK_TIMEOUT, batch: Default::default(), refused: Mutex::default(), admit_first: None, credential: "auth".into(), af: Default::default(), defer_b: None, db: Default::default() }
     }
 
     fn known_refusal(&self, key: &Key) -> Option<TransferRefusal> {
@@ -491,6 +528,17 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             slot = Some(Slot(&self.checks));
         }
         let mut verify_behind = false;
+        let mut b_behind = false;
+        // Deferred System B: a client in good standing, and room among the pending verdicts.
+        let who_b = if self.defer_b.is_some() && first.is_none() { Some(cred.map(str::to_string).unwrap_or_else(|| self.client_id())) } else { None };
+        let defer = match (&self.defer_b, &who_b) {
+            (Some(d), Some(w)) => match self.standing(w) {
+                Standing::Banned => return reply(nf1, false, Some(TransferRefusal::Busy)),
+                Standing::Probation => false,
+                Standing::Good => self.db.0.lock().unwrap().len() < d.max_pending,
+            },
+            _ => false,
+        };
         // A batch item's deadline covers its slot wait and the node check, cheap or full.
         let left = timeout.map(|t| t.checked_sub(started.elapsed()).filter(|d| !d.is_zero()));
         let checked = match (first, left) {
@@ -505,6 +553,22 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                     verify_behind = echo == Some(Checks::Cheap);
                     n
                 })
+            }
+            (None, left) if defer => {
+                // Cheap checks and System A now; System B behind (docs/arrival-path.md §4). A node
+                // without the split mode ran something else: then the full check, as before.
+                let l = left.flatten().unwrap_or(crate::node::CHECK_TRANSFER_TIMEOUT);
+                match self.node.check_transfer_mode_within(&raw, name, Checks::ProofA, l) {
+                    Ok((n, Some(Checks::ProofA))) => {
+                        b_behind = true;
+                        Ok(n)
+                    }
+                    Ok((n, None | Some(Checks::Proofs))) => Ok(n),
+                    Ok(_) => self.node.check_transfer_within(&raw, name, l.saturating_sub(started.elapsed()).max(Duration::from_millis(1))),
+                    // A node that refuses the mode value itself: the full check.
+                    Err(RpcError::Node(_, m)) if m.contains("checks") => self.node.check_transfer_within(&raw, name, l.saturating_sub(started.elapsed()).max(Duration::from_millis(1))),
+                    Err(e) => Err(e),
+                }
             }
             (None, Some(Some(l))) => self.node.check_transfer_within(&raw, name, l),
             (None, None) => self.node.check_transfer(&raw, name),
@@ -537,12 +601,19 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             }
             Err(_) => return reply(nf1, false, Some(TransferRefusal::Busy)),
         }
-        let r = self.api.with(|b, now| {
-            let r = b.submit_transfer(now, leaf.submission, FROM_WALLET);
-            b.poll(now);
-            r
-        });
-        reply(nf1, r.accepted(), admit_reason(r.outcome))
+        // Into the core, or through the intake's blob store and queue when one is set
+        // (docs/arrival-path.md §3); a full intake answers `busy`.
+        match self.api.admit_with(leaf.submission, FROM_WALLET, b_behind) {
+            Ok(r) => {
+                if b_behind && matches!(r.outcome, bundler_core::Admit::Accepted { .. }) {
+                    let now = Instant::now();
+                    self.db.0.lock().unwrap().push_back(BJob { key, raw, route: name, who: who_b.unwrap_or_default(), since: now, next_try: now });
+                    self.db.1.notify_one();
+                }
+                reply(nf1, r.accepted(), admit_reason(r.outcome))
+            }
+            Err(_) => reply(nf1, false, Some(TransferRefusal::Busy)),
+        }
     }
 }
 
@@ -588,7 +659,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     /// A client's standing from its bad-proof verdicts within the window: its own (probation, ban),
     /// and its credential's total across every client (ban at `ban_total`).
     pub fn standing(&self, who: &str) -> Standing {
-        let Some(af) = &self.admit_first else { return Standing::Good };
+        let thresholds = self.admit_first.clone().or_else(|| self.defer_b.as_ref().map(|_| AdmitFirst::default()));
+        let Some(af) = &thresholds else { return Standing::Good };
         let mut st = self.af.0.lock().unwrap();
         let mut live = |k: &str| -> usize {
             let Some(q) = st.strikes.get_mut(k) else { return 0 };
@@ -633,6 +705,63 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             let me = self.clone();
             std::thread::spawn(move || me.verify_loop());
         }
+        for _ in 0..self.defer_b.as_ref().map_or(0, |d| d.workers.max(1)) {
+            let me = self.clone();
+            std::thread::spawn(move || me.b_loop());
+        }
+    }
+
+    /// Transfers in the core waiting for their deferred System B verdict.
+    pub fn b_pending(&self) -> usize {
+        self.db.0.lock().unwrap().len()
+    }
+
+    fn b_loop(&self) {
+        let d = self.defer_b.clone().unwrap_or_default();
+        loop {
+            let job = {
+                let (m, cv) = &self.db;
+                let mut q = m.lock().unwrap();
+                loop {
+                    let now = Instant::now();
+                    if let Some(i) = q.iter().position(|j| j.next_try <= now) {
+                        break q.remove(i).unwrap();
+                    }
+                    q = cv.wait_timeout(q, Duration::from_millis(100)).unwrap().0;
+                }
+            };
+            self.b_check(&d, job);
+        }
+    }
+
+    /// One deferred System B check, and its verdict to the planner.
+    fn b_check(&self, d: &DeferB, mut job: BJob) {
+        let left = d.timeout.checked_sub(job.since.elapsed()).filter(|l| !l.is_zero());
+        let r = match left {
+            Some(l) => self.node.check_transfer_mode_within(&job.raw, job.route, Checks::ProofB, l),
+            None => Err(RpcError::Io("deadline".into())),
+        };
+        let pass = match r {
+            // Only an echo of the System B mode (or of the full check) is a verdict on System B.
+            Ok((_, Some(Checks::ProofB | Checks::Proofs))) => true,
+            Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => false,
+            // Busy, unreachable, or an answer that is no verdict: again until the deadline.
+            _ if job.since.elapsed() < d.timeout => {
+                job.next_try = Instant::now() + d.retry;
+                self.db.0.lock().unwrap().push_back(job);
+                return;
+            }
+            // Not checked in time: never a pass.
+            _ => false,
+        };
+        if !pass {
+            // These bytes are refused for good, and the sender is charged as for a bad proof.
+            self.remember_refusal(job.key, TransferRefusal::BadProof);
+            let mut st = self.af.0.lock().unwrap();
+            self.strike(&mut st, &job.who);
+            st.record_drop(job.key.0, WireDrop::BadProof);
+        }
+        self.api.b_verdict(&job.key.0, pass);
     }
 
     fn verify_loop(&self) {
@@ -666,7 +795,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     fn verified(&self, key: Key, r: Result<(B32, Option<Checks>), RpcError>) {
         let af = self.admit_first.clone().unwrap_or_default();
         let nf1 = key.0;
-        let verdict = match r {
+        let mut verdict = match r {
             Ok((_, Some(Checks::Proofs))) => None,
             // No proofs verdict: asked again until `give_up`, never handed to the core.
             Ok(_) => Some(TransferRefusal::Busy),
@@ -685,11 +814,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             // so `verifying()` and `gettransferstatus` never see it in neither place.
             let Some(sub) = st.items.get(&key).map(|v| v.leaf.submission.clone()) else { return };
             drop(st);
-            r_core = Some(self.api.with(|b, now| {
-                let r = b.submit_transfer(now, sub, FROM_WALLET);
-                b.poll(now);
-                r
-            }));
+            match self.api.admit(sub, FROM_WALLET) {
+                Ok(r) => r_core = Some(r),
+                // A full intake: asked again after `retry`, as a busy node is.
+                Err(_) => verdict = Some(TransferRefusal::Busy),
+            }
             st = self.af.0.lock().unwrap();
         }
         let Some(mut v) = st.items.remove(&key) else { return };

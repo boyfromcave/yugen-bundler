@@ -4,7 +4,9 @@
 //! Where the contract and the core differ, the difference is marked `DIFF` below.
 
 use crate::bundler::{Bundler, NoticeKind, WorkRefusal as CoreRefusal, WorkResult};
-use crate::mempool::{Admit, Refusal, Submission, WalletProofs};
+use crate::blob::{BlobKey, BlobStore};
+use crate::intake::{Intake, IntakeBusy};
+use crate::mempool::{Admit, HeldProofs, Refusal, Submission, SubmitResult, WalletProofs};
 use crate::node::{Assignment, MinerInfo, NodeState};
 use crate::statement;
 use crate::types::*;
@@ -26,6 +28,27 @@ fn unix_ms() -> Ms {
 
 fn sha256(b: &[u8]) -> Hash32 {
     Hash32(Sha256::digest(b).into())
+}
+
+/// A task input: bytes the core holds, or a wallet proof in the blob store by key and length.
+enum Input {
+    Bytes(Vec<u8>),
+    Stored(BlobKey, u64),
+}
+
+impl Input {
+    fn sha256(&self) -> Hash32 {
+        match self {
+            Input::Bytes(b) => sha256(b),
+            Input::Stored(k, _) => Hash32(*k),
+        }
+    }
+    fn len(&self) -> u64 {
+        match self {
+            Input::Bytes(b) => b.len() as u64,
+            Input::Stored(_, n) => *n,
+        }
+    }
 }
 
 struct Inner<V> {
@@ -75,6 +98,8 @@ pub struct CoreApi<V> {
     /// `verify_wait` for its verdict; otherwise it verifies inline under the lock.
     pool: Option<Arc<dyn VerdictSource + Send + Sync>>,
     pub verify_wait: Duration,
+    /// The arrival path's intake (docs/arrival-path.md §3); `None`: proofs are held in the core, as before.
+    intake: Option<Arc<Intake>>,
 }
 
 impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
@@ -83,13 +108,152 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
     }
 
     pub fn with_clock(b: Bundler<V>, clock: fn() -> Ms) -> Self {
-        CoreApi { inner: Mutex::new(Inner { b, by_script: BTreeMap::new(), next_miner: 1 << 30, notices: BTreeMap::new(), verdicts: BTreeMap::new() }), changed: Condvar::new(), clock, inputs_url: "/bundleinputs".into(), pool: None, verify_wait: Duration::from_secs(900) }
+        CoreApi { inner: Mutex::new(Inner { b, by_script: BTreeMap::new(), next_miner: 1 << 30, notices: BTreeMap::new(), verdicts: BTreeMap::new() }), changed: Condvar::new(), clock, inputs_url: "/bundleinputs".into(), pool: None, verify_wait: Duration::from_secs(900), intake: None }
     }
 
     /// Verify task proofs on `pool` (a `SplitPool` keeps System B on its own queue).
     pub fn with_pool(mut self, pool: Arc<dyn VerdictSource + Send + Sync>) -> Self {
         self.pool = Some(pool);
         self
+    }
+
+    /// Hands checked transfers to the planner through `intake` (docs/arrival-path.md §3): their
+    /// proofs go to its blob store, the core holds records only.
+    pub fn with_intake(mut self, intake: Arc<Intake>) -> Self {
+        self.intake = Some(intake);
+        self
+    }
+
+    pub fn intake(&self) -> Option<&Arc<Intake>> {
+        self.intake.as_ref()
+    }
+
+    /// Admits a checked transfer: straight into the core (no intake: as before), or through the
+    /// intake, then a planner step, answering what the core decided. `Err` only from the intake:
+    /// no room in its queue or store (the caller answers `busy`; nothing was kept).
+    pub fn admit(&self, s: Submission, from: Source) -> Result<SubmitResult, IntakeBusy> {
+        self.admit_with(s, from, false)
+    }
+
+    /// [`Self::admit`]; `b_unchecked`: only the cheap checks and System A have passed, the System B
+    /// verdict comes later through [`Self::b_verdict`] (deferred System B, docs/arrival-path.md §4).
+    pub fn admit_with(&self, s: Submission, from: Source, b_unchecked: bool) -> Result<SubmitResult, IntakeBusy> {
+        let Some(i) = self.intake.clone() else {
+            return Ok(self.with(|b, now| {
+                let r = b.submit_transfer(now, s, from);
+                if let (true, Admit::Accepted { .. }, Some(nf1)) = (b_unchecked, r.outcome, r.nf1) {
+                    b.b_pending.insert(nf1);
+                }
+                b.poll(now);
+                r
+            }));
+        };
+        let seq = i.stage_with(s, from, b_unchecked)?;
+        self.plan_records();
+        // The record was taken by this step or by an earlier one that another submitter ran.
+        Ok(i.take_answer(seq).unwrap_or(SubmitResult { nf1: None, route: None, outcome: Admit::Refused(Refusal::Malformed) }))
+    }
+
+    /// The deferred System B verdict (docs/arrival-path.md §4): through the log when an intake is
+    /// set (the planner applies it in order), straight to the core otherwise. Returns whether the
+    /// transfer is (or will be) evicted.
+    pub fn b_verdict(&self, nf1: &Nf, pass: bool) -> bool {
+        if let Some(i) = self.intake.clone() {
+            if i.log.append(&crate::log::LogEvent::BVerdict { nf1: *nf1, pass }).is_ok() {
+                self.plan_records();
+                return !pass;
+            }
+        }
+        self.with(|b, now| {
+            let r = b.b_verdict(now, nf1, pass);
+            b.poll(now);
+            r
+        })
+    }
+
+    /// The planner's step of the arrival path: consumes the log from its committed offset, applies
+    /// each event, commits, then sweeps unreferenced blobs when due. Returns the events taken.
+    pub fn plan_records(&self) -> usize {
+        let Some(i) = self.intake.clone() else { return 0 };
+        let _one = i.planner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = 0;
+        loop {
+            let from = i.log.committed(crate::intake::PLANNER);
+            let batch = match i.log.read(from, 256) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("arrival path: event log read at {from}: {e}");
+                    break;
+                }
+            };
+            let Some(&(last, _)) = batch.last() else { break };
+            taken += batch.len();
+            let answers = self.with(|b, now| {
+                let mut a = Vec::new();
+                for (seq, e) in batch {
+                    match e {
+                        // Idempotent by nf_1: a record applied twice is `AlreadyHeld` the second time.
+                        crate::log::LogEvent::TransferAdmitted { record, b_unchecked, from } => {
+                            let r = b.submit_record(now, record, from);
+                            if b_unchecked && matches!(r.outcome, Admit::Accepted { .. }) {
+                                if let Some(nf1) = r.nf1 {
+                                    b.b_pending.insert(nf1);
+                                }
+                            }
+                            a.push((seq, r));
+                        }
+                        // Idempotent by nf_1: a verdict on a transfer no longer pending changes nothing.
+                        crate::log::LogEvent::BVerdict { nf1, pass } => {
+                            b.b_verdict(now, &nf1, pass);
+                        }
+                        _ => {}
+                    }
+                }
+                b.poll(now);
+                a
+            });
+            let _ = i.log.commit(crate::intake::PLANNER, last + 1);
+            let mut appended = i.appended.lock().unwrap_or_else(|e| e.into_inner());
+            for (seq, r) in answers {
+                if let Some(at) = appended.remove(&seq) {
+                    let us = at.elapsed().as_micros() as u64;
+                    i.note(|st| {
+                        st.planned += 1;
+                        st.to_planner_us += us;
+                        st.to_planner_max_us = st.to_planner_max_us.max(us);
+                    });
+                }
+                i.answer(seq, r);
+            }
+        }
+        drop(_one);
+        self.sweep_blobs(false);
+        taken
+    }
+
+    /// Removes blobs no held transfer points to (mined and out of the reorg cache, expired,
+    /// replaced, refused), at most every `gc_every` unless `force`. Returns how many were removed.
+    pub fn sweep_blobs(&self, force: bool) -> usize {
+        let Some(i) = self.intake.clone() else { return 0 };
+        {
+            let mut last = i.last_gc.lock().unwrap_or_else(|e| e.into_inner());
+            if !force && last.is_some_and(|t| t.elapsed() < i.gc_every) {
+                return 0;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let live: std::collections::HashSet<BlobKey> = self.with(|b, _| {
+            let held = b.mempool.entries.values().filter_map(|e| e.proofs.as_ref()).chain(b.mempool.proof_cache.iter().map(|x| &x.2));
+            held.filter_map(|p| match p {
+                HeldProofs::Stored(s) => Some([s.a, s.b]),
+                HeldProofs::Inline(_) => None,
+            })
+            .flatten()
+            .collect()
+        });
+        let n = crate::blob::sweep(&*i.store, &live, i.gc_grace);
+        i.note(|st| st.swept += n as u64);
+        n
     }
 
     /// Applies every finished verdict (the owner's loop calls this; a waiting request does too).
@@ -172,7 +336,10 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
     /// Timers and the assembler; the owner calls this on its clock (see `Bundler::next_timer`) and
     /// after chain events. Returns the tasks pushed to push miners, for the caller's stratum.
     pub fn tick(&self) -> Vec<Assignment> {
-        self.with(|b, now| b.poll(now))
+        let r = self.with(|b, now| b.poll(now));
+        // Blobs of transfers mined, expired or dropped since the last sweep (when an intake is set).
+        self.sweep_blobs(false);
+        r
     }
 
     fn task(b: &Bundler<V>, a: &Assignment, inputs_url: &str) -> wire::BundleTask {
@@ -223,7 +390,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             }
             _ => (None, vec![]),
         };
-        let blobs = Self::blobs(b, a.task);
+        let blobs = Self::inputs(b, a.task);
         let flags: Vec<Option<(u64, u64)>> = n.leaves.iter().map(|l| Some((l.fee, l.class_fee))).collect();
         wire::BundleTask {
             node: Hash32(a.statement),
@@ -233,7 +400,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             critical: a.critical,
             auth_mode: a.auth_mode,
             statement: wire::Statement { digest: Hash32(a.statement), cells: to_wire(cells), children, half },
-            inputs: blobs.iter().map(|(name, data)| wire::InputRef { name: name.clone(), url: format!("{inputs_url}/{id}/{name}"), sha256: sha256(data), bytes: data.len() as u64 }).collect(),
+            inputs: blobs.iter().map(|(name, data)| wire::InputRef { name: name.clone(), url: format!("{inputs_url}/{id}/{name}"), sha256: data.sha256(), bytes: data.len() }).collect(),
             lease: wire::Lease { deadline_ms: a.deadline_ms, lease_ms: a.deadline_ms - a.issued_ms },
             payout: wire::Payout {
                 script: Bytes(a.payout.clone()),
@@ -252,7 +419,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
 
     /// The inputs a task's prover needs: wallet proofs of its leaves, its children's proofs, or
     /// the node's internal proofs.
-    fn blobs(b: &Bundler<V>, tid: TaskId) -> Vec<(String, Vec<u8>)> {
+    /// Stored wallet proofs are named by key and length: the lease path never reads them.
+    fn inputs(b: &Bundler<V>, tid: TaskId) -> Vec<(String, Input)> {
         let Some(t) = b.tasks.get(&tid) else { return vec![] };
         let n = &b.nodes[&t.node];
         let mut out = Vec::new();
@@ -263,7 +431,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
                 // The verified Internal proofs (the copies that won, whose cells the list names).
                 for x in n.tasks.iter().map(|x| &b.tasks[x]) {
                     if let (TaskKind::BInternal(h), Some(p)) = (x.kind, &x.proof) {
-                        out.push((format!("internal{h}.b"), p.clone()));
+                        out.push((format!("internal{h}.b"), Input::Bytes(p.clone())));
                     }
                 }
                 return out;
@@ -273,13 +441,18 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
         for i in range {
             if n.is_sub() {
                 let proofs = b.mempool.entries.get(&n.leaves[i].nf1).and_then(|e| e.proofs.as_ref());
-                if let Some(p) = proofs {
-                    out.push((format!("leaf{i}.{sys}"), if sys == "a" { p.a.clone() } else { p.b.clone() }));
+                match proofs {
+                    Some(HeldProofs::Inline(p)) => out.push((format!("leaf{i}.{sys}"), Input::Bytes(if sys == "a" { p.a.clone() } else { p.b.clone() }))),
+                    Some(HeldProofs::Stored(s)) => {
+                        let (k, n) = if sys == "a" { (s.a, s.len[0]) } else { (s.b, s.len[1]) };
+                        out.push((format!("leaf{i}.{sys}"), Input::Stored(k, n)));
+                    }
+                    None => {}
                 }
             } else if let Some(c) = b.nodes.get(&n.kids[i]) {
                 let p = if sys == "a" { &c.proof_a } else { &c.proof_b };
                 if let Some(p) = p {
-                    out.push((format!("child{i}.{sys}"), p.clone()));
+                    out.push((format!("child{i}.{sys}"), Input::Bytes(p.clone())));
                 }
             }
         }
@@ -327,6 +500,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
                 reason: match r {
                     DropReason::Expired => wire::DropReason::Expired,
                     DropReason::ModeChange => wire::DropReason::ModeChange,
+                    DropReason::BadProof => wire::DropReason::BadProof,
                     DropReason::NullifierSpent => wire::DropReason::ConflictMined,
                     DropReason::Replaced => wire::DropReason::Evicted,
                     DropReason::AnchorLost => wire::DropReason::Reorg,
@@ -451,7 +625,30 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
         if !g.b.tasks.contains_key(&tid) || !g.b.nodes.get(&g.b.tasks[&tid].node).is_some_and(|n| !matches!(n.state, NodeState::Dead(_))) {
             return Err(ApiError::new(wire::codes::INVALID_PARAMS, "no such task"));
         }
-        let inputs = Self::blobs(&g.b, tid).into_iter().map(|(name, data)| wire::InputBlob { name, sha256: sha256(&data), data: Bytes(data) }).collect();
+        let list = Self::inputs(&g.b, tid);
+        drop(g);
+        // Stored wallet proofs are read from the blob store off the core's lock, checked against their key.
+        let mut inputs = Vec::with_capacity(list.len());
+        for (name, data) in list {
+            let data = match data {
+                Input::Bytes(d) => d,
+                Input::Stored(k, _) => {
+                    let store = self.intake.as_ref().map(|i| i.store.clone());
+                    let got = store.as_deref().map(|s: &dyn BlobStore| s.get(&k));
+                    match got {
+                        Some(Ok(Some(d))) => {
+                            if let Some(i) = &self.intake {
+                                let n = d.len() as u64;
+                                i.note(|st| st.proof_bytes_read += n);
+                            }
+                            d
+                        }
+                        _ => return Err(ApiError::new(wire::codes::INTERNAL, format!("input {name} unavailable"))),
+                    }
+                }
+            };
+            inputs.push(wire::InputBlob { name, sha256: sha256(&data), data: Bytes(data) });
+        }
         Ok(wire::BundleInputs { task_id: task_id.to_string(), inputs })
     }
 
