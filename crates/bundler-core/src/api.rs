@@ -130,7 +130,10 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
 
     /// Admits a checked transfer: straight into the core (no intake: as before), or through the
     /// intake, then a planner step, answering what the core decided. `Err` only from the intake:
-    /// no room in its queue or store (the caller answers `busy`; nothing was kept).
+    /// no room in its log or store, or no answer from the planner yet (the caller answers `busy`).
+    ///
+    /// With an intake the core does not check the wallet proofs again: call this only after they
+    /// were checked (the node-fed bundler calls it after the node's `yugen_checktransfer`).
     pub fn admit(&self, s: Submission, from: Source) -> Result<SubmitResult, IntakeBusy> {
         self.admit_with(s, from, false)
     }
@@ -142,7 +145,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             return Ok(self.with(|b, now| {
                 let r = b.submit_transfer(now, s, from);
                 if let (true, Admit::Accepted { .. }, Some(nf1)) = (b_unchecked, r.outcome, r.nf1) {
-                    b.b_pending.insert(nf1);
+                    b.mark_b_pending(&nf1);
                 }
                 b.poll(now);
                 r
@@ -150,22 +153,26 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
         };
         let seq = i.stage_with(s, from, b_unchecked)?;
         self.plan_records();
-        // The record was taken by this step or by an earlier one that another submitter ran.
-        Ok(i.take_answer(seq).unwrap_or(SubmitResult { nf1: None, route: None, outcome: Admit::Refused(Refusal::Malformed) }))
+        // The record was taken by this step or by an earlier one that another submitter ran. No
+        // answer (the log could not be read): `busy`; the record is admitted when it can be, and
+        // a resubmission is then answered `duplicate`.
+        i.take_answer(seq).ok_or(IntakeBusy::StoreError)
     }
 
-    /// The deferred System B verdict (docs/arrival-path.md §4): through the log when an intake is
-    /// set (the planner applies it in order), straight to the core otherwise. Returns whether the
-    /// transfer is (or will be) evicted.
-    pub fn b_verdict(&self, nf1: &Nf, pass: bool) -> bool {
+    /// The deferred System B verdict on the transfer `nf1` whose System B proof has the digest
+    /// `proof_b` (docs/arrival-path.md §4): through the log when an intake is set (the planner
+    /// applies it in order), straight to the core otherwise. A verdict on other bytes under the
+    /// same `nf_1` changes nothing. Without an intake, returns whether it evicted; with one, whether
+    /// the verdict was a fail (the planner applies it).
+    pub fn b_verdict(&self, nf1: &Nf, proof_b: &B32, pass: bool) -> bool {
         if let Some(i) = self.intake.clone() {
-            if i.log.append(&crate::log::LogEvent::BVerdict { nf1: *nf1, pass }).is_ok() {
+            if i.log.append(&crate::log::LogEvent::BVerdict { nf1: *nf1, proof_b: *proof_b, pass }).is_ok() {
                 self.plan_records();
                 return !pass;
             }
         }
         self.with(|b, now| {
-            let r = b.b_verdict(now, nf1, pass);
+            let r = b.b_verdict(now, nf1, proof_b, pass);
             b.poll(now);
             r
         })
@@ -175,7 +182,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
     /// each event, commits, then sweeps unreferenced blobs when due. Returns the events taken.
     pub fn plan_records(&self) -> usize {
         let Some(i) = self.intake.clone() else { return 0 };
-        let _one = i.planner.lock().unwrap_or_else(|e| e.into_inner());
+        let one = i.planner.lock().unwrap_or_else(|e| e.into_inner());
         let mut taken = 0;
         loop {
             let from = i.log.committed(crate::intake::PLANNER);
@@ -188,31 +195,54 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             };
             let Some(&(last, _)) = batch.last() else { break };
             taken += batch.len();
+            let mut refused_blobs = Vec::new();
             let answers = self.with(|b, now| {
+                let mine = i.appended.lock().unwrap_or_else(|e| e.into_inner());
                 let mut a = Vec::new();
                 for (seq, e) in batch {
                     match e {
                         // Idempotent by nf_1: a record applied twice is `AlreadyHeld` the second time.
                         crate::log::LogEvent::TransferAdmitted { record, b_unchecked, from } => {
+                            // A record whose System B check was in progress when an earlier process
+                            // stopped: that check is gone with it, so it is not admitted (the wallet
+                            // resubmits; its blobs are swept). Replay recovery would restart it.
+                            if b_unchecked && !mine.contains_key(&seq) {
+                                continue;
+                            }
+                            let keys = [record.stored.a, record.stored.b];
                             let r = b.submit_record(now, record, from);
                             if b_unchecked && matches!(r.outcome, Admit::Accepted { .. }) {
                                 if let Some(nf1) = r.nf1 {
-                                    b.b_pending.insert(nf1);
+                                    b.mark_b_pending(&nf1);
                                 }
+                            }
+                            if matches!(r.outcome, Admit::Refused(_)) {
+                                refused_blobs.extend(keys);
                             }
                             a.push((seq, r));
                         }
-                        // Idempotent by nf_1: a verdict on a transfer no longer pending changes nothing.
-                        crate::log::LogEvent::BVerdict { nf1, pass } => {
-                            b.b_verdict(now, &nf1, pass);
+                        // Idempotent by nf_1 and digest: a verdict on a transfer no longer pending changes nothing.
+                        crate::log::LogEvent::BVerdict { nf1, proof_b, pass } => {
+                            b.b_verdict(now, &nf1, &proof_b, pass);
                         }
                         _ => {}
                     }
                 }
+                drop(mine);
+                // A refused record's blobs go at once unless a held transfer points to them.
+                if !refused_blobs.is_empty() {
+                    let live = Self::live_keys(b);
+                    refused_blobs.retain(|k| !live.contains(k));
+                }
                 b.poll(now);
                 a
             });
-            let _ = i.log.commit(crate::intake::PLANNER, last + 1);
+            for k in refused_blobs {
+                let _ = i.store.remove(&k);
+            }
+            if let Err(e) = i.log.commit(crate::intake::PLANNER, last + 1) {
+                eprintln!("arrival path: planner commit at {}: {e}", last + 1);
+            }
             let mut appended = i.appended.lock().unwrap_or_else(|e| e.into_inner());
             for (seq, r) in answers {
                 if let Some(at) = appended.remove(&seq) {
@@ -222,17 +252,40 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
                         st.to_planner_us += us;
                         st.to_planner_max_us = st.to_planner_max_us.max(us);
                     });
+                    i.answer(seq, r);
                 }
-                i.answer(seq, r);
             }
         }
-        drop(_one);
+        // Retention: with no replay yet (docs/arrival-path.md §3.4), events the planner committed
+        // are not read again; the log keeps at most `RETAIN` of them.
+        let committed = i.log.committed(crate::intake::PLANNER);
+        let mut last = i.retained.lock().unwrap_or_else(|e| e.into_inner());
+        if committed >= *last + crate::intake::RETAIN {
+            match i.log.retain_from(committed) {
+                Ok(()) => *last = committed,
+                Err(e) => eprintln!("arrival path: retention at {committed}: {e}"),
+            }
+        }
+        drop(last);
+        drop(one);
         self.sweep_blobs(false);
         taken
     }
 
+    /// Blob keys a held transfer or the reorg cache points to.
+    fn live_keys(b: &Bundler<V>) -> std::collections::HashSet<BlobKey> {
+        let held = b.mempool.entries.values().filter_map(|e| e.proofs.as_ref()).chain(b.mempool.proof_cache.iter().map(|x| &x.2));
+        held.filter_map(|p| match p {
+            HeldProofs::Stored(s) => Some([s.a, s.b]),
+            HeldProofs::Inline(_) => None,
+        })
+        .flatten()
+        .collect()
+    }
+
     /// Removes blobs no held transfer points to (mined and out of the reorg cache, expired,
-    /// replaced, refused), at most every `gc_every` unless `force`. Returns how many were removed.
+    /// replaced, refused), at most every `gc_every` unless `force`. Records in the log that the
+    /// planner has not taken yet keep theirs. Returns how many were removed.
     pub fn sweep_blobs(&self, force: bool) -> usize {
         let Some(i) = self.intake.clone() else { return 0 };
         {
@@ -242,15 +295,20 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             }
             *last = Some(std::time::Instant::now());
         }
-        let live: std::collections::HashSet<BlobKey> = self.with(|b, _| {
-            let held = b.mempool.entries.values().filter_map(|e| e.proofs.as_ref()).chain(b.mempool.proof_cache.iter().map(|x| &x.2));
-            held.filter_map(|p| match p {
-                HeldProofs::Stored(s) => Some([s.a, s.b]),
-                HeldProofs::Inline(_) => None,
-            })
-            .flatten()
-            .collect()
-        });
+        // Under the planner's lock: no record moves from the log to the core meanwhile.
+        let _one = i.planner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = self.with(|b, _| Self::live_keys(b));
+        let from = i.log.committed(crate::intake::PLANNER);
+        if let Ok(pending) = i.log.read(from, usize::MAX) {
+            for (_, e) in pending {
+                if let crate::log::LogEvent::TransferAdmitted { record, .. } = e {
+                    live.insert(record.stored.a);
+                    live.insert(record.stored.b);
+                }
+            }
+        } else {
+            return 0;
+        }
         let n = crate::blob::sweep(&*i.store, &live, i.gc_grace);
         i.note(|st| st.swept += n as u64);
         n

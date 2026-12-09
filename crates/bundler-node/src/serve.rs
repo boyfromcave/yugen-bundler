@@ -118,6 +118,8 @@ impl Default for DeferB {
 /// A transfer waiting for its deferred System B verdict.
 struct BJob {
     key: Key,
+    /// The System B proof's digest (`proof_hash(2, ..)`): the verdict names it.
+    proof_b: B32,
     raw: Vec<u8>,
     route: &'static str,
     who: String,
@@ -603,11 +605,12 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         }
         // Into the core, or through the intake's blob store and queue when one is set
         // (docs/arrival-path.md §3); a full intake answers `busy`.
+        let proof_b = bundler_core::statement::proof_hash(2, &leaf.submission.proofs.b);
         match self.api.admit_with(leaf.submission, FROM_WALLET, b_behind) {
             Ok(r) => {
                 if b_behind && matches!(r.outcome, bundler_core::Admit::Accepted { .. }) {
                     let now = Instant::now();
-                    self.db.0.lock().unwrap().push_back(BJob { key, raw, route: name, who: who_b.unwrap_or_default(), since: now, next_try: now });
+                    self.db.0.lock().unwrap().push_back(BJob { key, proof_b, raw, route: name, who: who_b.unwrap_or_default(), since: now, next_try: now });
                     self.db.1.notify_one();
                 }
                 reply(nf1, r.accepted(), admit_reason(r.outcome))
@@ -741,27 +744,32 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             Some(l) => self.node.check_transfer_mode_within(&job.raw, job.route, Checks::ProofB, l),
             None => Err(RpcError::Io("deadline".into())),
         };
-        let pass = match r {
+        // (pass, a verdict on the bytes): a timeout fails the transfer but is no verdict on its proof.
+        let (pass, verdict) = match r {
             // Only an echo of the System B mode (or of the full check) is a verdict on System B.
-            Ok((_, Some(Checks::ProofB | Checks::Proofs))) => true,
-            Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => false,
+            Ok((_, Some(Checks::ProofB | Checks::Proofs))) => (true, true),
+            Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => (false, true),
             // Busy, unreachable, or an answer that is no verdict: again until the deadline.
             _ if job.since.elapsed() < d.timeout => {
                 job.next_try = Instant::now() + d.retry;
                 self.db.0.lock().unwrap().push_back(job);
                 return;
             }
-            // Not checked in time: never a pass.
-            _ => false,
+            // Not checked in time: never a pass. The transfer is evicted; the sender is not charged,
+            // so a slow or unreachable node never bans honest senders.
+            _ => (false, false),
         };
-        if !pass {
+        if !pass && !verdict {
+            self.af.0.lock().unwrap().record_drop(job.key.0, WireDrop::Expired);
+        }
+        if !pass && verdict {
             // These bytes are refused for good, and the sender is charged as for a bad proof.
             self.remember_refusal(job.key, TransferRefusal::BadProof);
             let mut st = self.af.0.lock().unwrap();
             self.strike(&mut st, &job.who);
             st.record_drop(job.key.0, WireDrop::BadProof);
         }
-        self.api.b_verdict(&job.key.0, pass);
+        self.api.b_verdict(&job.key.0, &job.proof_b, pass);
     }
 
     fn verify_loop(&self) {

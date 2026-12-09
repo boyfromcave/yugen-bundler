@@ -21,7 +21,7 @@ fn events() -> Vec<LogEvent> {
     };
     vec![
         LogEvent::TransferAdmitted { record, b_unchecked: true, from: Source(2) },
-        LogEvent::BVerdict { nf1: [5; 32], pass: false },
+        LogEvent::BVerdict { nf1: [5; 32], proof_b: [6; 32], pass: false },
         LogEvent::TransferDropped { nf1: [5; 32], reason: 6 },
         LogEvent::JobLeased { task: 1, miner: 2, deadline_ms: 3 },
         LogEvent::ProofReceived { task: 1, miner: 2, sha256: [6; 32] },

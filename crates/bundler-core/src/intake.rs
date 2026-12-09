@@ -48,6 +48,9 @@ const RESULTS_MAX: usize = 65_536;
 /// The planner's consumer name in the log.
 pub const PLANNER: &str = "planner";
 
+/// Retention: the planner's log is cut to its committed offset every this many events.
+pub const RETAIN: u64 = 4096;
+
 /// An intake: the blob store, the log to the planner, and the planner's answers by sequence number.
 pub struct Intake {
     pub store: Arc<dyn BlobStore>,
@@ -62,6 +65,8 @@ pub struct Intake {
     pub(crate) appended: Mutex<BTreeMap<u64, Instant>>,
     /// One planner step at a time: read, apply, commit.
     pub(crate) planner: Mutex<()>,
+    /// The offset the log was last cut to (retention).
+    pub(crate) retained: Mutex<u64>,
     results: Mutex<BTreeMap<u64, SubmitResult>>,
     pub(crate) last_gc: Mutex<Option<Instant>>,
     pub(crate) stats: Mutex<IntakeStats>,
@@ -69,7 +74,7 @@ pub struct Intake {
 
 impl Intake {
     pub fn new(store: Arc<dyn BlobStore>, log: Arc<dyn EventLog>) -> Self {
-        Self { store, log, max_lag: 4096, gc_grace: Duration::from_secs(120), gc_every: Duration::from_secs(10), appended: Mutex::default(), planner: Mutex::default(), results: Mutex::default(), last_gc: Mutex::new(None), stats: Mutex::default() }
+        Self { store, log, max_lag: 4096, gc_grace: Duration::from_secs(120), gc_every: Duration::from_secs(10), appended: Mutex::default(), planner: Mutex::default(), retained: Mutex::default(), results: Mutex::default(), last_gc: Mutex::new(None), stats: Mutex::default() }
     }
 
     pub fn stats(&self) -> IntakeStats {
@@ -111,11 +116,14 @@ impl Intake {
         let proof_hash = [statement::proof_hash(1, &s.proofs.a), statement::proof_hash(2, &s.proofs.b)];
         drop(s.proofs);
         let record = TransferRecord { transfer: s.transfer, vout: s.vout, vin: s.vin, proof_hash, stored: StoredProofs { a: ka, b: kb, len } };
+        // Held across the append: the planner never sees this record before it is known as ours.
+        let mut mine = self.appended.lock().unwrap_or_else(|e| e.into_inner());
         let seq = self.log.append(&LogEvent::TransferAdmitted { record, b_unchecked, from }).map_err(|_| {
             self.note(|st| st.busy += 1);
             IntakeBusy::StoreError
         })?;
-        self.appended.lock().unwrap_or_else(|e| e.into_inner()).insert(seq, Instant::now());
+        mine.insert(seq, Instant::now());
+        drop(mine);
         self.note(|st| {
             st.staged += 1;
             st.proof_bytes_stored += len[0] + len[1];

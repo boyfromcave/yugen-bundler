@@ -31,7 +31,7 @@ pub enum LogEvent {
     /// wallet proof is still being checked (deferred System B, §4).
     TransferAdmitted { record: TransferRecord, b_unchecked: bool, from: Source },
     /// The deferred System B check's verdict on `nf1`. A timeout is `pass: false`.
-    BVerdict { nf1: Nf, pass: bool },
+    BVerdict { nf1: Nf, proof_b: B32, pass: bool },
     /// A held transfer left (mined, expired, replaced, refused, failed its System B check).
     TransferDropped { nf1: Nf, reason: u8 },
     JobLeased { task: u64, miner: u32, deadline_ms: u64 },
@@ -73,9 +73,10 @@ impl LogEvent {
                 w.u8(*b_unchecked as u8);
                 w.u64(from.0);
             }
-            LogEvent::BVerdict { nf1, pass } => {
+            LogEvent::BVerdict { nf1, proof_b, pass } => {
                 w.u8(2);
                 w.raw(nf1);
+                w.raw(proof_b);
                 w.u8(*pass as u8);
             }
             LogEvent::TransferDropped { nf1, reason } => {
@@ -150,7 +151,7 @@ impl LogEvent {
                 let from = Source(r.u64()?);
                 LogEvent::TransferAdmitted { record: TransferRecord { transfer, vout, vin, proof_hash, stored: StoredProofs { a, b: bk, len } }, b_unchecked, from }
             }
-            2 => LogEvent::BVerdict { nf1: r.b32()?, pass: r.u8()? != 0 },
+            2 => LogEvent::BVerdict { nf1: r.b32()?, proof_b: r.b32()?, pass: r.u8()? != 0 },
             3 => LogEvent::TransferDropped { nf1: r.b32()?, reason: r.u8()? },
             4 => LogEvent::JobLeased { task: r.u64()?, miner: r.u32()?, deadline_ms: r.u64()? },
             5 => LogEvent::ProofReceived { task: r.u64()?, miner: r.u32()?, sha256: r.b32()? },
@@ -367,8 +368,12 @@ impl EventLog for DiskLog {
         let mut g = self.lock();
         let seq = g.head;
         let f = frame(seq, &e.encode());
-        g.file.write_all(&f)?;
-        g.file.sync_data()?;
+        if let Err(err) = g.file.write_all(&f).and_then(|_| g.file.sync_data()) {
+            // Never leave part of a frame behind: the next append would land after it.
+            let end = g.end;
+            let _ = g.file.set_len(end);
+            return Err(err);
+        }
         let at = g.end;
         g.index.insert(seq, at);
         g.end += f.len() as u64;
@@ -387,8 +392,11 @@ impl EventLog for DiskLog {
             let len = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
             let mut p = vec![0u8; len];
             g.file.read_exact(&mut p)?;
-            let e = LogEvent::decode(&p).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("event {seq}: unknown version or kind")))?;
-            out.push((seq, e));
+            // An event this build cannot read (a later version) is skipped, never a stop.
+            match LogEvent::decode(&p) {
+                Some(e) => out.push((seq, e)),
+                None => eprintln!("event log: event {seq} has an unknown version or kind; skipped"),
+            }
         }
         Ok(out)
     }
@@ -410,12 +418,14 @@ impl EventLog for DiskLog {
     fn retain_from(&self, seq: u64) -> std::io::Result<()> {
         let mut g = self.lock();
         let Some((_, &off)) = g.index.range(seq..).next() else {
-            // Everything goes.
+            // Everything goes. The head is saved first: a crash between the two never reuses a
+            // sequence number.
+            self.write_offsets(&g)?;
             g.file.set_len(0)?;
             g.file.sync_all()?;
             g.index.clear();
             g.end = 0;
-            return self.write_offsets(&g);
+            return Ok(());
         };
         if off == 0 {
             return Ok(());

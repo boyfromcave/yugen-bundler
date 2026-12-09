@@ -243,7 +243,8 @@ pub struct Bundler<V> {
     /// Transfers admitted after their System B wallet proof's check started and before its
     /// verdict (deferred System B, docs/arrival-path.md §4). Invariant: no bundle holding one of
     /// these is ever offered for delivery ([`Self::candidate_of`], [`Self::relay_decision`]).
-    pub b_pending: std::collections::BTreeSet<Nf>,
+    /// Keyed by `nf_1`, holding the System B proof digest (`proof_hash[1]`) the verdict must name.
+    pub b_pending: BTreeMap<Nf, B32>,
     events: Vec<Event>,
     /// Notices to miners about their leases (C-28), drained by the owner.
     notices: Vec<Notice>,
@@ -782,6 +783,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             return false;
         }
         self.uncovered.remove(nf1);
+        self.b_pending.remove(nf1);
         self.events.push(Event::TransferDropped { nf1: *nf1, reason: why });
         // Every node holding it, and every node above one, is a bundle that would be refused: they
         // die (ancestors first, so none inherits it); the other transfers go back to be bundled again.
@@ -807,19 +809,29 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.admitted(now, a, from)
     }
 
+    /// Marks an admitted transfer as waiting for its System B verdict (deferred System B).
+    pub fn mark_b_pending(&mut self, nf1: &Nf) {
+        if let Some(e) = self.mempool.entries.get(nf1) {
+            self.b_pending.insert(*nf1, e.proof_hash[1]);
+        }
+    }
+
     /// Whether a node holds a transfer still waiting for its System B verdict.
     fn awaits_b(&self, n: &BNode) -> bool {
-        !self.b_pending.is_empty() && n.leaves.iter().any(|l| self.b_pending.contains(&l.nf1))
+        !self.b_pending.is_empty() && n.leaves.iter().any(|l| self.b_pending.contains_key(&l.nf1))
     }
 
     /// The deferred System B verdict on `nf1` (docs/arrival-path.md §4). A pass releases it for
     /// delivery; a fail (or a timeout, never taken as a pass) evicts it: every node holding it and
     /// every node above dies, their jobs are cancelled, the other transfers are bundled again.
-    /// Idempotent: a verdict on a transfer not pending changes nothing. Returns whether it evicted.
-    pub fn b_verdict(&mut self, now: Ms, nf1: &Nf, pass: bool) -> bool {
-        if !self.b_pending.remove(nf1) {
+    /// The verdict names the System B proof's digest: one on other bytes under the same `nf_1`
+    /// (a replacement) changes nothing. Idempotent: a verdict on a transfer not pending changes
+    /// nothing. Returns whether it evicted.
+    pub fn b_verdict(&mut self, now: Ms, nf1: &Nf, proof_b: &B32, pass: bool) -> bool {
+        if self.b_pending.get(nf1) != Some(proof_b) {
             return false;
         }
+        self.b_pending.remove(nf1);
         if pass {
             return false;
         }
@@ -841,6 +853,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         if let (Admit::Accepted { replaced }, Some(nf1)) = (a.result.outcome, a.result.nf1) {
             if let Some(old) = replaced {
                 self.uncovered.remove(&old);
+                self.b_pending.remove(&old);
                 self.events.push(Event::TransferDropped { nf1: old, reason: DropReason::Replaced });
                 // Plan §7: nodes holding the old transfer stay, with it marked dead.
                 self.refresh_liveness();

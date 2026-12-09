@@ -5,6 +5,7 @@ use bundler_core::api::CoreApi;
 use bundler_core::blob::{BlobStore, MemBlobStore};
 use bundler_core::intake::{Intake, IntakeBusy, PLANNER};
 use bundler_core::log::{EventLog, LogEvent, MemLog};
+use bundler_core::statement;
 use bundler_core::testkit;
 use bundler_core::*;
 use bundler_proto::{self as wire, BundlerApi, Bytes, Hash32};
@@ -131,4 +132,39 @@ fn an_admitted_transfer_is_never_dropped_under_load() {
     assert_eq!(api.with(|b, _| b.mempool.entries.len()), accepted);
     assert_eq!(i.log.lag(PLANNER), 0);
     assert_eq!(i.stats().planned as usize, accepted);
+}
+
+#[test]
+fn after_a_restart_unchecked_records_are_not_admitted_checked_ones_are() {
+    use bundler_core::blob::DiskBlobStore;
+    use bundler_core::log::DiskLog;
+    let dir = std::env::temp_dir().join(format!("yb-intake-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mk = || {
+        let mut b = Bundler::new(Config::one_shot(), MockVerifier);
+        testkit::seed_chain(&mut b, TIP);
+        b
+    };
+    let b = mk();
+    let subs: Vec<_> = (0..2).map(|s| testkit::submission(&b, &testkit::transfer(s, 1, TIP, false), 5000)).collect();
+    {
+        // Staged, then the process stops before the planner takes them.
+        let i = Intake::new(Arc::new(DiskBlobStore::open(dir.join("b"), 1 << 30).unwrap()), Arc::new(DiskLog::open(dir.join("l")).unwrap()));
+        i.stage_with(subs[0].clone(), Source(2), false).unwrap();
+        i.stage_with(subs[1].clone(), Source(2), true).unwrap();
+    }
+    let mut i = Intake::new(Arc::new(DiskBlobStore::open(dir.join("b"), 1 << 30).unwrap()), Arc::new(DiskLog::open(dir.join("l")).unwrap()));
+    i.gc_grace = Duration::ZERO;
+    let i = Arc::new(i);
+    let api = CoreApi::new(mk()).with_intake(i.clone());
+    assert_eq!((i.log.head(), i.log.committed(PLANNER)), (2, 0));
+    assert_eq!(api.plan_records(), 2);
+    // The checked record is admitted; the one whose System B check died with the process is not.
+    let nf = |s: &Submission| statement::split_record(&s.transfer).unwrap().transfer.nf[0];
+    assert!(api.with(|b, _| b.mempool.entries.contains_key(&nf(&subs[0])) && !b.mempool.entries.contains_key(&nf(&subs[1]))));
+    assert!(api.with(|b, _| b.b_pending.is_empty()));
+    // Its blobs went with the sweep that follows the planner step.
+    api.sweep_blobs(true);
+    assert_eq!(i.store.usage().blobs, 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }

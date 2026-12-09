@@ -138,7 +138,7 @@ fn a_pass_admits_and_the_b_pass_releases() {
     assert_eq!(submit(&fed, &raw), (true, None));
     // In the planner after System A alone, held back from delivery until System B passes.
     assert!(api.with(|b, _| b.mempool.entries.contains_key(&nf1)));
-    assert!(api.with(|b, _| b.b_pending.contains(&nf1)));
+    assert!(api.with(|b, _| b.b_pending.contains_key(&nf1)));
     wait(|| api.with(|b, _| b.b_pending.is_empty()));
     assert_eq!(node.b_calls.load(Ordering::SeqCst), 1);
     assert!(matches!(fed.transfer_status(&Hash32(nf1)).unwrap(), TransferStatus::Pending { .. } | TransferStatus::InBundleCandidate));
@@ -178,7 +178,9 @@ fn a_timeout_is_never_a_pass() {
     assert_eq!(submit(&fed, &raw), (true, None));
     wait(|| !api.with(|b, _| b.mempool.entries.contains_key(&nf1)));
     assert!(node.b_calls.load(Ordering::SeqCst) > 1);
-    assert_eq!(fed.transfer_status(&Hash32(nf1)).unwrap(), TransferStatus::Dropped { reason: DropReason::BadProof });
+    // Evicted, never passed; the sender is not charged for the node's silence and may send again.
+    assert!(matches!(fed.transfer_status(&Hash32(nf1)).unwrap(), TransferStatus::Dropped { .. }));
+    assert_eq!(fed.standing(&fed.client_id()), bundler_node::serve::Standing::Good);
 }
 
 #[test]
