@@ -208,3 +208,44 @@ strikes (probation after 4 within 10 minutes, so that client's next uploads get 
 before admission; ban after 16, then `busy`; the credential-wide ban at 64); `--b-pending-max`
 (1024) transfers awaiting a verdict at once, beyond which uploads are checked in full first; and
 the listener's per-client rate, in-flight and pending limits, unchanged.
+
+## 5. Wallet route: binary upload (`--wallet-binary`)
+
+Beside JSON-RPC `submittransfer`, which keeps working unchanged, the wallet listener serves (when
+switched on) a route that carries the transaction as raw bytes: no hex, no JSON around it. A
+1.41 MB transfer is 1.41 MB on the wire instead of 2.83 MB.
+
+Request:
+
+```
+POST /v1/transfer/leaf        (or /v1/transfer/deposit)
+Content-Type: application/octet-stream
+Content-Length: <n>                       required; 1 <= n <= 1,835,008
+X-Yugen-Sha256: <64 hex digits>           required; SHA-256 of the body, either case
+
+<n bytes: the transaction in consensus serialization, exactly the bytes whose hex goes in
+ submittransfer's "tx" for the same route>
+```
+
+Before the body is read: the credential if the listener has one (`401`), the request token and
+the per-client limits (`429`), the length (`411` none, `400` zero, `413` over the cap) and the
+digest header (`400` missing or malformed). Then the body must arrive within the listener's body
+deadline (`408`) and hash to the declared digest (`400`; nothing is submitted).
+
+Answer: HTTP 200 with the JSON-RPC 2.0 envelope `submittransfer` would give, `id` null:
+
+```
+{"jsonrpc":"2.0","result":{"nf1":"<hex>","route":"leaf","accepted":true,"reason":null},"id":null}
+```
+
+`reason` takes the same values (`duplicate`, `busy`, `bad-proof`, `fee-too-low`, ...), and an
+error is `{"jsonrpc":"2.0","error":{"code":...,"message":...},"id":null}`. The per-client limits are
+the JSON route's, shared with it: one request token before anything is read, the submit cost, one
+submission in flight per client and network, the pending cap (`429` with code `-32005` when one
+is reached), and the refused-submission charge. Status is read as before with
+`gettransferstatus`.
+
+**Wallet side (ycash6 and yewd).** Take the transaction bytes the wallet already builds for
+`submittransfer`; POST them to `/v1/transfer/<route>` with the two headers; read `result` exactly
+as from `submittransfer`. A bundler that does not serve the route answers `400` (its body is not
+JSON-RPC) or `404`: fall back to `submittransfer`.
