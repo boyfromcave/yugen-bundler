@@ -40,9 +40,11 @@ block in any case, so the planner aims each tree at that block.
   still being proved*. Cap merges open only when their children are proven and checked: no parent
   is dispatched before its children are checked (record Q-1 stays open).
 - **What is offered.** With the deadline cut on, a proven parentless node is offered for delivery
-  only if it is a cap root, a tree that admits nothing more, or the one node the last cut found
-  alone (a lone transfer: threshold 1 is kept, it goes out for the next block). Everything else is
-  waiting for the next cut, which it could not have beaten to the chain anyway.
+  only if it is a cap root, a tree that admits nothing more, or a node the last cut could not merge:
+  every node when no cap could be planned (a lone transfer: threshold 1 is kept, it goes out for the
+  next block) and a node too near its anchor's expiry. A node left over by a size limit waits for
+  the next cut. A cap root is never wrapped again (it is on its way to the node). When a cut's cap
+  dies before it is proven (a child died, a refusal), the cut is made again for the same deadline.
 - **Replaced while on:** the cadence and gain cap triggers and the idle drain. The full-tree trigger
   stays, and the latency trigger stays as a backstop at `max(cap_max_wait_ms, 2 x block interval)`.
 
@@ -62,7 +64,8 @@ does not carry to other tasks. It did compound with verify load: a proof that ha
 waited in the verify queue past its lease expired the lease, voided its pair (so the valid proof was
 then refused as expired) and doubled the next copy's lease, adding work to the queue that caused it.
 A lease now stops running once its proof is admitted (`Lease::received`); the verdict releases or
-voids it.
+voids it; a verdict that never comes still ends the lease `RECEIVED_BACKSTOP_MS` (600 s, the
+b2verify timeout) past its deadline. This fix applies with the deadline cut off too.
 
 ## Delivery off the step loop
 
@@ -71,7 +74,8 @@ check and `submitbundle` on a thread of their own. Invariants kept: a root is ma
 handed over, so it counts against the block's room and is never offered twice (a transport error
 un-marks it for a retry); its records are reserved only when the node accepts it; a cap planned
 over a root still in `submitbundle` dies on acceptance (`bundle_delivered`); answers are applied on
-the step loop in order.
+the step loop in order; a root still being delivered is never offered again; if the thread dies,
+the sidecar says so and delivers on the step loop, with the root check taken back.
 
 ## Limits on a bundle's size
 
@@ -107,5 +111,5 @@ the step loop in order.
 `--block-interval-ms` the network's target spacing (75000 on the fast testnet),
 `--deliver-margin-ms` at least the measured root check plus `submitbundle` time,
 `--predict-a-ms`, `--predict-b-internal-ms`, `--predict-b-top-ms` the cards' measured times (the cut
-lead is computed from them), `--cap-flight-max 4`. `--no-deadline-cut` and `--inline-deliver`
-restore the previous behaviour.
+lead is computed from them), `--cap-flight-max 4` (the default; 1 with `--no-deadline-cut`).
+`--no-deadline-cut` and `--inline-deliver` restore the previous planner and delivery.
