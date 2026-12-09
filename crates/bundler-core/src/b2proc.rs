@@ -190,7 +190,11 @@ impl Worker {
                     }
                 }
             })
-            .map_err(|e| B2Reject::Spawn(e.to_string()))?;
+            .map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                B2Reject::Spawn(e.to_string())
+            })?;
         let mut w = Worker { child, stdin, lines, own_group: cfg.own_group };
         match w.lines.recv_timeout(cfg.start_timeout) {
             Ok(l) if l.trim() == "READY" => Ok(w),
@@ -220,7 +224,12 @@ pub struct B2Process {
     idle: Mutex<Vec<Worker>>,
     /// Serve workers started over the process's life (restarts included), for logs and tests.
     started: AtomicU64,
+    /// This instance's number in the process: two `B2Process` on one work directory (the
+    /// one-shot root check beside the pool) never share an input file name.
+    inst: u64,
 }
+
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
 
 impl B2Process {
     pub fn new(cfg: B2Config) -> std::io::Result<Self> {
@@ -229,7 +238,7 @@ impl B2Process {
         if cfg.serve && cfg.work.to_string_lossy().chars().any(char::is_whitespace) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "b2 work directory must not contain whitespace"));
         }
-        Ok(Self { cfg, running: Mutex::new(0), free: Condvar::new(), seq: AtomicU64::new(0), idle: Mutex::new(Vec::new()), started: AtomicU64::new(0) })
+        Ok(Self { cfg, running: Mutex::new(0), free: Condvar::new(), seq: AtomicU64::new(0), idle: Mutex::new(Vec::new()), started: AtomicU64::new(0), inst: INSTANCES.fetch_add(1, Ordering::Relaxed) })
     }
 
     /// Serve workers started so far (each restart counts).
@@ -246,7 +255,10 @@ impl B2Process {
         let n = n.min(self.cfg.max_running.max(1));
         loop {
             let _slot = self.slot();
-            if self.idle.lock().unwrap().len() >= n {
+            // Workers in use are held by calls that hold the other taken slots (a call without a
+            // worker yet starts one): count them, so warm never starts more than `n` alive.
+            let busy = self.running.lock().unwrap().saturating_sub(1);
+            if self.idle.lock().unwrap().len() + busy >= n {
                 return Ok(());
             }
             let w = self.start_worker()?;
@@ -282,7 +294,7 @@ impl B2Process {
         }
         let _slot = self.slot();
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        let base = self.cfg.work.join(format!("b2-{}-{n}", std::process::id()));
+        let base = self.cfg.work.join(format!("b2-{}-{}-{n}", std::process::id(), self.inst));
         let (fi, fp) = (base.with_extension("inout"), base.with_extension("proof"));
         let _clean = Cleanup(vec![fi.clone(), fp.clone()]);
         std::fs::write(&fi, inout).map_err(|e| B2Reject::Spawn(e.to_string()))?;
@@ -341,6 +353,8 @@ impl B2Process {
     /// call's proof file passes; a `REJECT` line rejects and keeps the worker; anything else (no
     /// answer in time, the worker gone, an unexpected line) rejects and kills the worker, and the
     /// next call starts a new one.
+    /// Note: a worker that died is replaced here, inside the slot, so such a check can take up to
+    /// `start_timeout` plus `timeout`; root checks share these slots in serve mode.
     fn serve_call(&self, op: &str, kind: &str, fi: &std::path::Path, fp: &std::path::Path, digest: Option<&B32>) -> Result<(), B2Reject> {
         let popped = self.idle.lock().unwrap().pop();
         let mut w = match popped {
@@ -368,12 +382,15 @@ impl B2Process {
         let line = line.trim().to_string();
         let answer = if line.starts_with("ACCEPT ") && line.ends_with(&fp_s) {
             Ok(())
-        } else if line.starts_with("REJECT ") && (line.contains(&format!("{fp_s}:")) || line.starts_with("REJECT job:")) {
+        } else if line.starts_with("REJECT ") && line.contains(&format!("{fp_s}:")) {
             Err(B2Reject::Exit(Some(1), line))
         } else {
             return Err(B2Reject::Worker(format!("unexpected answer {line:?}")));
         };
-        self.idle.lock().unwrap().push(w);
+        let mut idle = self.idle.lock().unwrap();
+        if idle.len() < self.cfg.max_running.max(1) {
+            idle.push(w);
+        }
         answer
     }
 

@@ -12,8 +12,10 @@ fast testnet a check took 31-36 s with its queue wait, while cards prove a node 
 once, prints `READY`, then answers one job line at a time over a pipe. Node checks and the root
 check at delivery go to the same workers, so the plan is never loaded again after start.
 
-- **Memory per worker: about 9-10 GB for the worker's whole life** (8.9-9.0 GB peak measured; it
-  holds every shape, since the root verifier serves every kind). With `--b2workers 0` or absent
+- **Memory per worker: about 9-10 GB for the worker's whole life** (8.9-9.0 GB physical
+  footprint measured for `serve`, 9.57 GB peak footprint measured for the one-shot root call that
+  loads the same shapes; budgeted at 10 GB). It holds every shape, since the root verifier serves
+  every kind. The pool never runs more than `--b2workers` workers. With `--b2workers 0` or absent
   the bundler starts as many as the available memory holds at 10 GB each
   (`b2proc::SERVE_WORKER_BYTES`), at least one, at most 16; where the memory is unknown, one.
   Size the host for `b2workers x 10 GB` plus the bundler and System A.
@@ -22,11 +24,15 @@ check at delivery go to the same workers, so the plan is never loaded again afte
   without `serve`, or a bad plan). The other workers load in the background.
 - **Per-check timeout:** `--b2timeout-s` (default 60 with serve). A check that does not answer in
   time is a rejection; the worker is killed with its process group and replaced on the next
-  check.
+  check. That replacement loads the plan inside the next check's slot, so a check right after a
+  worker died can take up to `--b2start-timeout-s` plus `--b2timeout-s`.
+- **Root checks share the workers** with node checks: when every worker is busy (or one is being
+  replaced), the delivery's root check waits for a free one.
 - **Failures:** only an `ACCEPT` line naming the check's own proof file passes. A `REJECT` line
   rejects and keeps the worker. A worker that exits, closes its pipe, answers anything else or
-  leaves a stray line is killed and replaced; its check is a rejection. A panic in the verifier
-  pool's thread is a rejection too (`vpool`).
+  leaves a stray line (including a `REJECT job:` line: the bundler never sends a malformed job) is killed and replaced; its check is a rejection. A worker that panics answers
+  `REJECT` and exits; it is replaced. A panic in the verifier pool's thread is a rejection too
+  (`vpool`).
 - **Mode:** a plan is for one mode byte and the workers hold a mode-0 plan; a proof of another
   mode is rejected, as the one-shot call refuses it.
 - `--b2serve 0` restores one process a call (5.25 GB a node call and 9.57 GB a root call, only
@@ -64,8 +70,8 @@ verify the wallet proofs again in `yugen-bundlerd`: the node verified them befor
 transaction (N-VERIFY), and the core's wallet verifier there is `NodeVerifiedWallet`, which passes
 a non-empty proof; only the record checks run (shape, fee, conflict, statement). What it did one
 at a time was fetching each transaction (`getrawtransaction`, about 1.4 MB a leaf). The fetches
-now run `node::RAW_TX_AT_ONCE` (2) at once, outside the core lock, before the core sees any of
-them; a failed fetch ends the pass as before and the transaction is fetched again next step.
+now run `node::RAW_TX_AT_ONCE` (2) at once, outside the core lock, in chunks of eight (so a
+backlog is never held in memory at once); a failed fetch ends the pass as before and the transaction is fetched again next step.
 
 ## Deploy
 

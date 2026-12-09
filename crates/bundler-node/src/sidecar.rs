@@ -159,9 +159,10 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         // The new transactions' bytes are fetched first, outside the core lock and several at once
         // (`NodeRpc::raw_txs`); each is then handed to the core alone. A fetch error ends the pass
         // as before (the transaction stays unseen and is fetched again next step).
+        // In chunks, so a large backlog is never held in memory at once (a leaf is about 1.4 MB).
         let new: Vec<String> = pool.into_iter().filter(|t| !self.seen.contains(t)).collect();
-        let raws = self.node.raw_txs(&new);
-        for (txid, raw) in new.into_iter().zip(raws) {
+        let fetched = new.chunks(crate::node::RAW_TX_AT_ONCE * 4).flat_map(|c| c.iter().cloned().zip(self.node.raw_txs(c)));
+        for (txid, raw) in fetched {
             let Some(raw) = raw? else { continue };
             self.seen.insert(txid.clone());
             match tx::parse(&raw) {

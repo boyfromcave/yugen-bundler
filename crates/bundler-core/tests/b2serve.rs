@@ -143,3 +143,31 @@ fn serve_workers_run_at_once_up_to_max_running() {
     assert!(t.elapsed() < Duration::from_millis(1100), "{:?}", t.elapsed());
     assert_eq!(starts(&dir), 2, "no restarts");
 }
+
+#[test]
+fn warm_never_starts_more_than_max_running() {
+    let _one = one();
+    // A check holds one worker (slow answer) while warm(2) runs: two alive in all, never three.
+    let answer = "if [ -e \"$dir/slow\" ]; then rm \"$dir/slow\"; sleep 0.5; fi; echo \"ACCEPT $op x $proof\"";
+    let (p, dir) = serve_script("srv-warm", answer, 2);
+    let p = std::sync::Arc::new(p);
+    std::fs::write(dir.join("slow"), "").unwrap();
+    let busy = { let p = p.clone(); std::thread::spawn(move || p.verify_node(TaskKind::BTop, 0, 1, &D, &wire(&D))) };
+    std::thread::sleep(Duration::from_millis(150));
+    p.warm(2).unwrap();
+    assert_eq!(busy.join().unwrap(), Ok(()));
+    p.warm(2).unwrap();
+    for _ in 0..4 {
+        assert_eq!(p.verify_node(TaskKind::BTop, 0, 1, &D, &wire(&D)), Ok(()));
+    }
+    assert_eq!(starts(&dir), 2);
+}
+
+#[test]
+fn serve_a_stray_job_reject_drops_the_worker() {
+    let _one = one();
+    let (p, dir) = serve_script("srv-jobrej", "echo \"REJECT job: bad\"", 1);
+    assert!(matches!(p.verify_node(TaskKind::BTop, 0, 1, &D, &wire(&D)), Err(B2Reject::Worker(_))));
+    assert!(matches!(p.verify_node(TaskKind::BTop, 0, 1, &D, &wire(&D)), Err(B2Reject::Worker(_))));
+    assert_eq!(starts(&dir), 2);
+}
