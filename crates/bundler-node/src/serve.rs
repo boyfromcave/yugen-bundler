@@ -761,7 +761,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         // (pass, a verdict on the bytes): a timeout fails the transfer but is no verdict on its proof.
         let (pass, verdict) = match r {
             Ok(true) => (true, true),
-            Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => (false, true),
+            // A verdict on the proof: the bytes are refused for good and the sender charged.
+            Err(RpcError::Node(code, m)) if refusal_of(code, &m) == TransferRefusal::BadProof => (false, true),
+            // Refused for another reason (anchor out of the window, a nullifier spent meanwhile):
+            // evicted, but no verdict on the proof and no charge.
+            Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => (false, false),
             // Busy, unreachable, or an answer that is no verdict: again until the deadline.
             _ if job.since.elapsed() < d.timeout => {
                 job.next_try = Instant::now() + d.retry;

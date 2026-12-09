@@ -195,7 +195,6 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             };
             let Some(&(last, _)) = batch.last() else { break };
             taken += batch.len();
-            let mut refused_blobs = Vec::new();
             let answers = self.with(|b, now| {
                 let mine = i.appended.lock().unwrap_or_else(|e| e.into_inner());
                 let mut a = Vec::new();
@@ -209,15 +208,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
                             if b_unchecked && !mine.contains_key(&seq) {
                                 continue;
                             }
-                            let keys = [record.stored.a, record.stored.b];
                             let r = b.submit_record(now, record, from);
                             if b_unchecked && matches!(r.outcome, Admit::Accepted { .. }) {
                                 if let Some(nf1) = r.nf1 {
                                     b.mark_b_pending(&nf1);
                                 }
-                            }
-                            if matches!(r.outcome, Admit::Refused(_)) {
-                                refused_blobs.extend(keys);
                             }
                             a.push((seq, r));
                         }
@@ -229,17 +224,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
                     }
                 }
                 drop(mine);
-                // A refused record's blobs go at once unless a held transfer points to them.
-                if !refused_blobs.is_empty() {
-                    let live = Self::live_keys(b);
-                    refused_blobs.retain(|k| !live.contains(k));
-                }
                 b.poll(now);
                 a
             });
-            for k in refused_blobs {
-                let _ = i.store.remove(&k);
-            }
             if let Err(e) = i.log.commit(crate::intake::PLANNER, last + 1) {
                 eprintln!("arrival path: planner commit at {}: {e}", last + 1);
             }

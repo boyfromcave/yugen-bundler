@@ -72,8 +72,8 @@ planner cannot answer (the log cannot be read), the wallet is told `busy`; the r
 when it can be, and a resubmission is then `duplicate`. The core does not check the proofs of a
 record again: the intake is used only after the node's check (the node-fed bundler).
 
-A record the planner refuses has its blobs removed at once (unless a held transfer points to the
-same bytes); events the planner cannot decode (a later version) are skipped and logged.
+A record the planner refuses leaves its blobs to the next sweep (blobs are keyed by content, so the
+same bytes may belong to a later record); events the planner cannot decode (a later version) are skipped and logged.
 
 ### 3.2 Events (version 1)
 
@@ -179,7 +179,9 @@ jobs start beside the check.
 
 **Verdicts** reach the planner as `BVerdict` events (or directly without an intake):
 - pass: nothing changes; the transfer may be delivered.
-- fail: the transfer is
+- another refusal during the check (anchor out of the window, a nullifier spent meanwhile):
+  evicted as below, without a strike and without refusing the bytes for good.
+- fail (a `bad-proof` refusal): the transfer is
   evicted (`DropReason::BadProof`), every node holding it and every node above dies, their jobs are
   cancelled, the other transfers are planned again; the transaction's bytes are refused for good
   (the refused-bytes cache); the sender gets a bad-proof strike.
