@@ -249,3 +249,136 @@ is reached), and the refused-submission charge. Status is read as before with
 `submittransfer`; POST them to `/v1/transfer/<route>` with the two headers; read `result` exactly
 as from `submittransfer`. A bundler that does not serve the route answers `400` (its body is not
 JSON-RPC) or `404`: fall back to `submittransfer`.
+
+## 6. Wallet route: reserve, then upload (`--wallet-reserve`)
+
+The wallet first sends the small record; the bundler runs the cheap checks and answers with a
+short-lived reservation; the wallet then uploads the transaction against it. A transfer that fails
+the cheap checks costs the bundler about 4 KB in and no proof bytes, and a nullifier already held
+or reserved gets no upload slot. Off by default; the JSON and binary routes are unchanged.
+
+### 6.1 Reserve
+
+```
+POST /v1/reserve
+Content-Type: application/json
+Content-Length: <= 65,536
+
+{"route": "leaf" | "deposit",
+ "record": "<hex: transfer (§7.1 encoding) || vout (iff VB) || vin (deposit), as in a bundle record, §15.1>",
+ "proof_len": [<System A proof bytes>, <System B proof bytes>],
+ "size": <bytes of the transaction that will be uploaded>,
+ "sha256": "<64 hex: SHA-256 of those bytes>"}
+```
+
+Checks, in order, none reading a proof:
+
+1. The request itself. Answered with an HTTP error status and a JSON-RPC error envelope
+   (`{"jsonrpc":"2.0","error":{"code":...,"message":...},"id":null}`), no `result`: `411` no
+   length, `413` body over 64 KiB, `400` not JSON, `route` not `leaf` or `deposit`, a field
+   missing or malformed, `proof_len` not two numbers, or `size` that is zero, over 1,835,008 or
+   smaller than the record plus both proof lengths. Also `401` (credential) and `429` (request
+   token) as on every request.
+2. Caps. `429` with an error envelope when the client holds `--reserve-per-client` live
+   reservations, or when its live reservations and pending transfers together reach the listener's
+   pending cap. `--reserve-max` live reservations in all: `result` with `reason` `busy`.
+3. Cheap checks, answered as `result` with `accepted: false` and `reason` (the `submittransfer`
+   values, `nf1` filled in when the record decoded): a client banned for bad proofs or a planner
+   lagging at its bound (`busy`); the record decodes and matches the route (`malformed`,
+   `wrong-route`); its anchor is in the window (`anchor-window`); no nullifier is spent (`spent`);
+   the declared proof lengths are within the consensus maxima (`malformed`); the fee pays for the
+   declared weight (`fee-too-low`); no nullifier is held by another transfer it does not out-pay
+   (`conflict`) or by itself (`duplicate`). A refusal here costs the client the submit cost of its
+   rate bucket, as a refused submission does.
+4. No live reservation holds the same `nf_1` (`conflict`); the caps of step 2 again.
+
+A bundler without the cheap checks answers `wrong-route`.
+
+Answer (HTTP 200, JSON-RPC 2.0 envelope, `id` null):
+
+```
+{"result": {"nf1": "<hex>", "route": "leaf", "accepted": true, "reason": null,
+            "reservation": "<32 hex>", "upload": "/v1/upload/<32 hex>",
+            "expires_ms": 60000, "size": <n>}, ...}
+```
+
+or `"accepted": false` with `reason` (the `submittransfer` values). Nothing is admitted by a
+reservation; `gettransferstatus` says `unknown` until the upload.
+
+### 6.2 Upload
+
+```
+POST /v1/upload/<reservation>
+Content-Type: application/octet-stream
+Content-Length: <exactly the reserved size>
+X-Yugen-Sha256: <optional; if sent, must be the reserved digest>
+
+<the transaction bytes, as for the binary route>
+```
+
+Refused before the body is read: an unknown or expired reservation, or one made by another client
+(`404` in every case, so a token's existence is never revealed); the per-client limits of the
+binary route (`429`); a `Content-Length` other than the reserved size, or a declared digest other than the
+reserved one (`400`). A reservation is used once, whatever the outcome. The body must hash to the
+reserved digest (`400`, nothing submitted). It is then submitted exactly as the binary route
+submits (same checks, answers and per-client limits), and the answer is that route's. An upload
+whose transfer is not the reserved `nf_1` is charged the submit cost.
+
+**Wallet side (ycash6 and yewd).** Build the transaction as for `submittransfer`. Send the record
+(the transfer encoding, plus the output vector and deposit inputs where present), the two proof
+lengths, the transaction's size and SHA-256 to `/v1/reserve`. On `accepted`, POST the transaction
+to the returned `upload` path within `expires_ms`; on a refusal, show it as a refused send without
+uploading; on `busy` or `429`, retry later. Both steps happen behind one send action. A bundler that
+does not serve the route answers `404` or a JSON-RPC error with no `reservation`: fall back to the
+binary route or `submittransfer`.
+
+### 6.3 What an attacker can still make the bundler spend
+
+- Per reservation request: one token of its rate bucket, a body of at most 64 KiB, a record decode
+  and the core's cheap checks (microseconds). A refused one costs it the submit cost.
+- Per reservation granted: one of `--reserve-per-client` slots and one of `--reserve-max` for up to
+  `--reserve-ttl-s`, and one `nf_1` blocked for others meanwhile. A client can squat at most
+  `per_client` slots, and the listener's total bounds everyone; an `nf_1` blocked by a squatter
+  belongs to a transfer whose record the squatter knows, which in practice is its own.
+- Per upload with a valid reservation: reading at most the reserved size (1.75 MiB), one SHA-256,
+  then the node's full check as on the other routes. **A well-formed record with bad proofs still
+  costs one full proof verification** (or, with deferred System B, one System A check plus one
+  background System B check and the level-0 jobs started before the verdict, §4). That is bounded
+  by the same per-client limits and the bad-proof strikes, not removed.
+- Open question (not implemented): a stamp (proof of work a phone can pay in about a second) or a
+  fee bond on the reservation would make bad proofs cost the sender; it is a wallet protocol change,
+  not consensus (decision record R-Q1).
+
+## 7. Settings a deploy uses to switch each part on
+
+| Part | Setting | Default |
+|---|---|---|
+| Blob store, intake, event log, planner on records | `--blob-dir <dir>` (`--blob-max-bytes`, `--intake-max-lag`) | off |
+| Deferred System B | `--defer-b` (`--b-checks`, `--b-timeout-s`, `--b-pending-max`); node with ycash6 split checks | off |
+| Binary upload route | `--wallet-binary` (on the wallet listener) | off |
+| Reserve then upload | `--wallet-reserve` (`--reserve-ttl-s`, `--reserve-max`, `--reserve-per-client`) | off |
+
+## 8. Load test (`bundler-sim`, `arrival_load`)
+
+`cargo run --release -p bundler-sim --bin arrival_load -- --secs 15 --rates 20,60 --threads 16`
+feeds synthetic transfers of real size (System A proof 650,000 bytes, System B 760,000; mock
+proofs, so no proof verification time) at a fixed rate from 16 submitting threads, once with the
+proofs held in the core (today) and once through the intake (disk blob store and disk event log).
+A counting allocator measures the heap. Measured 2026-12-08 on a laptop (APFS, where a sync
+is a full flush), 15 s per run:
+
+| Path | Rate | Admitted | Peak heap | Bundler copies per transfer | Admission p50 / p99 | Arrival to planner avg / max | Log hop avg / max | Blobs on disk |
+|---|---|---|---|---|---|---|---|---|
+| inline (today) | 20/s | 300 | 425 MB | 1 resident + 1 transient | 1.5 / 3.4 ms | 2.0 / 7.0 ms | - | - |
+| intake | 20/s | 300 | 4 MB | 0 resident + 1 transient | 28.5 / 52.6 ms | 30.4 / 59.9 ms | 4.3 / 10.5 ms | 423 MB |
+| inline (today) | 60/s | 900 | 1,272 MB | 1 resident + 1 transient | 1.5 / 3.4 ms | 1.9 / 6.1 ms | - | - |
+| intake | 60/s | 900 (59.2/s achieved) | 24 MB | 0 resident + 1 transient | 232 / 340 ms | 216 / 361 ms | 64 / 199 ms | 1,269 MB |
+
+"Copies" counts heap bytes the bundler allocated per transfer beyond the received body, in units of
+one transfer's proofs: the transient one is the mock verifier's comparison (inline) or hashing the
+proofs for their digests (intake). Reading: the intake keeps the planner's heap flat (records only)
+where today's path grows by 1.41 MB per held transfer; its cost is the synced writes of two blobs
+and one log frame per transfer, about 30 ms at 20/s and enough at 60/s on this disk to need all 16
+submitting threads (59.2/s achieved). Nothing was refused `busy` in any run. A server disk whose
+sync is cheaper, or group commit of the log (one sync for several appends), would lower it; neither
+is needed for 20/s. Node checks are not in these figures (§4 for their cost).

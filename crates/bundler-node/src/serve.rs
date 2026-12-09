@@ -314,6 +314,16 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     fn submit_transfers(&self, reqs: Vec<SubmitTransfer>) -> Vec<Result<SubmitTransferReply, ApiError>> {
         self.submit_batch(reqs)
     }
+    /// The core's cheap checks; a client banned for bad proofs gets no reservation.
+    fn reserve_check(&self, route: Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, (Option<Hash32>, TransferRefusal)> {
+        if self.standing(&self.client_id()) == Standing::Banned {
+            return Err((None, TransferRefusal::Busy));
+        }
+        if route == Route::Bundle {
+            return Err((None, TransferRefusal::WrongRoute));
+        }
+        self.api.reserve_check(route, record, proof_len)
+    }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         let core = self.api.transfer_status(nf1)?;
         if matches!(core, TransferStatus::Unknown | TransferStatus::Dropped { .. }) {
@@ -373,6 +383,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         self.0.transfer_status(nf1)
+    }
+    fn reserve_check(&self, route: Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, (Option<Hash32>, TransferRefusal)> {
+        self.0.reserve_check(route, record, proof_len)
     }
     fn bundle_template(&self, r: &TemplateRequest) -> Result<BundleTemplate, ApiError> {
         self.0.bundle_template(r)

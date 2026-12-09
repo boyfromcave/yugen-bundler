@@ -5,7 +5,7 @@
 //!
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2serve 1] [--b2timeout-s 60] [--b2start-timeout-s 600] [--b2queue 4] [--b2workers N]] \
-//!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60] [--wallet-binary]] \
+//!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60] [--wallet-binary] [--wallet-reserve [--reserve-ttl-s 60] [--reserve-max 1024] [--reserve-per-client 2]]] \
 //!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
@@ -30,7 +30,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         let k = args[i].trim_start_matches("--").to_string();
-        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" || k == "no-deadline-cut" || k == "inline-deliver" || k == "defer-b" || k == "wallet-binary" {
+        if k == "no-system-a" || k == "wallet-trust-forwarded" || k == "trust-forwarded" || k == "no-deadline-cut" || k == "inline-deliver" || k == "defer-b" || k == "wallet-binary" || k == "wallet-reserve" {
             o.insert(k, "1".into());
             i += 1;
         } else {
@@ -205,6 +205,15 @@ fn main() {
             trust_forwarded: o.contains_key("wallet-trust-forwarded"),
             // The binary upload route beside JSON-RPC (docs/arrival-path.md §5); off by default.
             binary_upload: o.contains_key("wallet-binary"),
+            // Reserve-then-upload (docs/arrival-path.md §6); off by default.
+            reserve: o.contains_key("wallet-reserve").then(|| {
+                let d = bundler_rpc::ReserveConfig::default();
+                bundler_rpc::ReserveConfig {
+                    ttl: Duration::from_secs(num("reserve-ttl-s", d.ttl.as_secs()).max(1)),
+                    max: (num("reserve-max", d.max as u64) as usize).max(1),
+                    per_client: (num("reserve-per-client", d.per_client as u64) as usize).max(1),
+                }
+            }),
             ..w
         };
         eprintln!("wallet listener {bind}: rate {}/s burst {} submit cost {}, {} pending per client, {} in flight", flt("wallet-rate", def.per_sec), flt("wallet-burst", def.burst), flt("wallet-submit-cost", def.submit_cost), cfg.pending_per_client, cfg.max_inflight);

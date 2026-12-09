@@ -252,6 +252,40 @@ impl Mempool {
         Ok((t, route, anchor))
     }
 
+    /// The cheap checks of a reservation (docs/arrival-path.md §6): every check of admission that
+    /// needs no proof bytes, on the record and the declared proof lengths. Changes nothing.
+    pub fn cheap_check(&self, cfg: &Config, chain: &ChainState, transfer: &[u8], vout: Option<&[u8]>, vin: &[DepositInput], len: [u64; 2]) -> Result<Nf, (Option<Nf>, Admit)> {
+        let (t, route, _) = self.precheck(cfg, chain, transfer).map_err(|r| (None, Admit::Refused(r)))?;
+        let nf1 = t.nf[0];
+        let no = |r| Err((Some(nf1), Admit::Refused(r)));
+        if vout.is_some() != (t.value_balance != 0) || vin.is_empty() != (t.value_balance >= 0) {
+            return no(Refusal::Malformed);
+        }
+        if t.value_balance != 0 && !statement::record_ok(transfer, vout, vin) {
+            return no(Refusal::Malformed);
+        }
+        if len[0] == 0 || len[1] == 0 || len[0] > consts::LEAF_PROOF_MAX_A || len[1] > consts::LEAF_PROOF_MAX_B {
+            return no(Refusal::Malformed);
+        }
+        let record_bytes = transfer.len() as u64 + vout.map_or(0, |v| v.len() as u64) + vin.iter().map(|i| 36 + 9 + i.script_sig.len() as u64).sum::<u64>();
+        let own_weight = Self::relay_fee(cfg, route, record_bytes, len[0] + len[1]);
+        if t.fee() < own_weight {
+            return no(Refusal::FeeTooLow);
+        }
+        if let Some(old) = self.conflict(&t) {
+            let e = &self.entries[&old];
+            if e.transfer == t {
+                return Err((Some(nf1), Admit::AlreadyHeld));
+            }
+            let olds: Vec<Nf> = { let mut v: Vec<Nf> = t.nf.iter().filter_map(|n| self.by_nf.get(n).copied()).collect(); v.dedup(); v };
+            let old_fees: u64 = olds.iter().map(|o| self.entries[o].fee).sum();
+            if olds.len() > 1 || t.fee() < old_fees + own_weight {
+                return no(Refusal::Conflict);
+            }
+        }
+        Ok(nf1)
+    }
+
     /// Admission (TP-1): decode, the fee check first, the conflict rule, then both wallet proofs.
     /// On a plain node (`node_bundle` false) the proofs are checked and not stored.
     pub fn submit<V: ProofVerifier + DepositCheck>(&mut self, cfg: &Config, chain: &ChainState, v: &V, now: Ms, s: Submission) -> Admitted {
