@@ -156,18 +156,22 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         let pool: BTreeSet<String> = self.node.mempool()?.into_iter().collect();
         self.seen.retain(|t| pool.contains(t));
         self.pool_txids = pool.clone();
-        for txid in pool {
-            if self.seen.contains(&txid) {
-                continue;
-            }
-            let Some(raw) = self.node.raw_tx(&txid)? else { continue };
+        // The new transactions' bytes are fetched first, outside the core lock and several at once
+        // (`NodeRpc::raw_txs`); each is then handed to the core alone. A fetch error ends the pass
+        // as before (the transaction stays unseen and is fetched again next step).
+        let new: Vec<String> = pool.into_iter().filter(|t| !self.seen.contains(t)).collect();
+        let raws = self.node.raw_txs(&new);
+        for (txid, raw) in new.into_iter().zip(raws) {
+            let Some(raw) = raw? else { continue };
             self.seen.insert(txid.clone());
             match tx::parse(&raw) {
                 Err(TxError::NotYugen) => {}
                 Err(_) => st.absorbed.push((txid, None)),
                 Ok(leaf) => {
                     // The node verified both wallet proofs before admitting the transaction
-                    // (N-VERIFY); the core checks them again with its own wallet verifier.
+                    // (N-VERIFY). `yugen-bundlerd`'s core does not verify them again: its wallet
+                    // verifier is `NodeVerifiedWallet` (a non-empty proof passes); only the
+                    // record checks (shape, fee, conflict, statement) run here.
                     let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
                     st.absorbed.push((txid, Some(r.outcome)));
                 }

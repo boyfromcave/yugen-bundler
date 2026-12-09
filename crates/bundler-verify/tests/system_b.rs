@@ -25,7 +25,7 @@ fn digest(w: &[u8]) -> B32 {
 
 fn proc_() -> B2Process {
     let work = std::env::temp_dir().join(format!("yb2-work-{}", std::process::id()));
-    B2Process::new(B2Config { bin: std::env::var("YB2_BIN").expect("YB2_BIN").into(), plan: dir(), rate: 2, work, timeout: Duration::from_secs(600), max_running: 1, own_group: false }).unwrap()
+    B2Process::new(B2Config { bin: std::env::var("YB2_BIN").expect("YB2_BIN").into(), plan: dir(), rate: 2, work, timeout: Duration::from_secs(600), max_running: 1, own_group: false, serve: std::env::var("YB2_SERVE").is_ok_and(|v| v == "1"), start_timeout: Duration::from_secs(600) }).unwrap()
 }
 
 #[test]

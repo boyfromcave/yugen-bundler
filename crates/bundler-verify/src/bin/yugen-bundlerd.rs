@@ -4,7 +4,7 @@
 //! own process on its own queue (C-31).
 //!
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
-//!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2timeout-s 600] [--b2queue 4] [--b2workers N]] \
+//!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2serve 1] [--b2timeout-s 60] [--b2start-timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60]] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
@@ -43,10 +43,16 @@ fn main() {
     let node = Ycashd(client.clone(), activation);
     let work = std::path::PathBuf::from(get("work", "target/bundlerd"));
 
-    // System B proofs are verified this many at once (`--b2workers`, 0 or absent: one a processor,
-    // as many as the available memory holds); verdicts still apply in the order proofs arrived.
+    // System B proofs are verified this many at once (`--b2workers`). With `--b2serve 1` (the
+    // default) each worker is a persistent `b2verify serve` process holding the plan and every
+    // shape, about 9-10 GB each for its whole life (b2proc::SERVE_WORKER_BYTES); 0 or absent: as
+    // many as the available memory holds at 10 GB each. With `--b2serve 0`, one process a call
+    // (5.25 GB node, 9.57 GB root, only while it runs). Verdicts are released as each check
+    // finishes (vpool, V-6).
+    let serve = num("b2serve", 1) != 0;
     let (cores, mem) = b2proc::host_capacity();
     let b_workers = match num("b2workers", 0) as usize {
+        0 if serve => b2proc::auto_serve_workers(cores, mem),
         0 => b2proc::auto_workers(cores, mem),
         n => n,
     };
@@ -57,18 +63,37 @@ fn main() {
             plan: o.get("b2plan").cloned().unwrap_or_else(|| die("--b2plan")).into(),
             rate: num("b2rate", 2) as u32,
             work: work.join("b2"),
-            timeout: Duration::from_secs(num("b2timeout-s", 600)),
+            // Per check: a serve worker answers in well under a second once loaded; a one-shot
+            // call also loads the plan (15-17 s), so its default stays 600 s.
+            timeout: Duration::from_secs(num("b2timeout-s", if serve { 60 } else { 600 })),
             max_running: b_workers,
             own_group: true,
+            serve,
+            start_timeout: Duration::from_secs(num("b2start-timeout-s", 600)),
         })
         .unwrap_or_else(|e| die(&e.to_string()))
     });
-    if b.is_some() {
-        eprintln!("b2verify workers {b_workers} (cores {cores}, available memory {})", mem.map_or("unknown".into(), |m| format!("{} MiB", m >> 20)));
+    if let Some(b) = &b {
+        eprintln!("b2verify workers {b_workers}{} (cores {cores}, available memory {})", if serve { " persistent" } else { "" }, mem.map_or("unknown".into(), |m| format!("{} MiB", m >> 20)));
+        // One serve worker up front: a b2verify without `serve`, or a bad plan, stops here
+        // instead of rejecting every System B proof later.
+        if let Err(e) = b.warm(1) {
+            die(&format!("b2verify serve did not start ({e:?}); a b2verify with `serve` is needed, or pass --b2serve 0"));
+        }
     }
-    // The root check is one call at a time on the sidecar's loop.
-    let b_root = b.as_ref().map(|b| B2Config { max_running: 1, ..b.cfg.clone() });
+    // One-shot: the root check is its own call, one at a time on the sidecar's loop. Serve: it goes
+    // to the same persistent workers (they hold every shape), so the plan is never reloaded.
+    let b_root = b.as_ref().filter(|_| !serve).map(|b| B2Config { max_running: 1, ..b.cfg.clone() });
     let v = Arc::new(NodeVerifiedWallet(RealVerifier { wallet: MockVerifier, a, b }));
+    if serve && b_workers > 1 {
+        // The other workers load in the background.
+        let v = v.clone();
+        std::thread::spawn(move || {
+            if let Some(Err(e)) = v.0.b.as_ref().map(|b| b.warm(b_workers)) {
+                eprintln!("b2verify serve warm-up: {e:?} (workers start on demand)");
+            }
+        });
+    }
     let pool = Arc::new(SplitPool::new(v.clone() as Arc<dyn ProofVerifier + Send + Sync>, 2, 64, b_workers, (num("b2queue", 4) as usize).max(b_workers)));
     let cfg = Config {
         max_bundle_transfers: num("max-bundle", 4) as usize,
@@ -85,7 +110,7 @@ fn main() {
         },
         ..Config::default()
     };
-    let core = Bundler::new(cfg, VerifierRef(v));
+    let core = Bundler::new(cfg, VerifierRef(v.clone()));
     let api = Arc::new(CoreApi::new(core).with_pool(pool));
     // Wallets submit transfers and deposits here (`submittransfer`); the node checks each one
     // (`yugen_checktransfer`) on the server's threads, `--checks` at once (decision record
@@ -154,6 +179,9 @@ fn main() {
         // The root's System B top proof gets the final `b2verify root` checks before it leaves.
         let p = B2Process::new(cfg).unwrap_or_else(|e| die(&e.to_string()));
         sc.root_check = Some(Box::new(move |c| p.verify_root(0, c.depth, &c.root, &c.proof_b).is_ok()));
+    } else if serve && v.0.b.is_some() {
+        let v = v.clone();
+        sc.root_check = Some(Box::new(move |c| v.0.b.as_ref().is_some_and(|p| p.verify_root(0, c.depth, &c.root, &c.proof_b).is_ok())));
     }
     let mut last = (usize::MAX, 0, 0, 0);
     let mut last_v = 0usize;

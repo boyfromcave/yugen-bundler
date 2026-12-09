@@ -45,6 +45,12 @@ pub trait NodeRpc {
     fn mempool(&self) -> Result<Vec<String>, RpcError>;
     /// `getrawtransaction <txid> 0`; `None` when it left the mempool meanwhile.
     fn raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>, RpcError>;
+    /// [`Self::raw_tx`] for each of `txids`, answers in the same order. The default asks one at a
+    /// time; [`Ycashd`] asks [`RAW_TX_AT_ONCE`] at once (a leaf is about 1.4 MB, so each answer is
+    /// a large hex string and the sidecar's mempool pass was bound to the round trips).
+    fn raw_txs(&self, txids: &[String]) -> Vec<Result<Option<Vec<u8>>, RpcError>> {
+        txids.iter().map(|t| self.raw_tx(t)).collect()
+    }
     /// `submitbundle {"tx", "proofs": [A, B]}` (the node interface, "N: M2", ycash6 `3c5c5736c`).
     fn submit_bundle(&self, b: &CandidateBundle) -> Result<BundleReply, RpcError>;
     /// `yugen_checktransfer [{"tx":hex,"route":"leaf"|"deposit"}]` (decision record
@@ -87,6 +93,10 @@ pub enum Checks {
 /// A ycashd node over JSON-RPC, and Yugen's activation height on its network (anchors below it are invalid).
 pub struct Ycashd(pub Client, pub u32);
 
+/// `getrawtransaction` calls [`Ycashd`] makes at once for the sidecar's mempool pass: below the
+/// node's `-rpcthreads 8` less the wallet route's and batches' check slots (docs/batch-submit.md).
+pub const RAW_TX_AT_ONCE: usize = 2;
+
 fn hexv<const N: usize>(v: &Value) -> Option<[u8; N]> {
     hex::decode(v.as_str()?).ok()?.try_into().ok()
 }
@@ -96,6 +106,21 @@ fn bad(m: &str) -> RpcError {
 }
 
 impl NodeRpc for Ycashd {
+    fn raw_txs(&self, txids: &[String]) -> Vec<Result<Option<Vec<u8>>, RpcError>> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out: Vec<std::sync::Mutex<Option<Result<Option<Vec<u8>>, RpcError>>>> = txids.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..RAW_TX_AT_ONCE.min(txids.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(t) = txids.get(i) else { return };
+                    *out[i].lock().unwrap() = Some(self.raw_tx(t));
+                });
+            }
+        });
+        out.into_iter().map(|m| m.into_inner().unwrap().unwrap_or_else(|| Err(RpcError::Io("not fetched".into())))).collect()
+    }
+
     fn info(&self) -> Result<(u32, bool), RpcError> {
         let v = self.0.call("yugen_getinfo", json!([]))?;
         Ok((v["tip_height"].as_u64().ok_or_else(|| bad("tip_height"))? as u32, v["active"].as_bool().unwrap_or(false)))

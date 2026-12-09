@@ -6,14 +6,22 @@
 //! once (`yugen-bundlerd` sizes it to the host with [`auto_workers`]). A timeout, a crash, a
 //! signal, any exit code but 0, or output other than one `ACCEPT` line is a rejection.
 //!
+//! With [`B2Config::serve`] (the default in `yugen-bundlerd`, `--b2serve 1`) the calls go to a pool
+//! of persistent `b2verify serve` workers instead: each loads the plan and the root verifier once
+//! (all four shapes; 8.9 GB peak measured, [`SERVE_WORKER_BYTES`] budgeted) and then answers one
+//! check at a time over a pipe, `node` and `root` alike, in tens of milliseconds instead of the
+//! 15-17 s a one-shot call spends loading the plan. A worker that dies, times out or answers out
+//! of protocol is killed and replaced on the next call; its check is a rejection.
+//!
 //! Wire form of a System B task proof (the public words travel with the proof):
 //! `LE32(n) || n bytes of public words (.inout) || proof bytes` (the form the node verifies,
 //! ycash6 `3c5c5736c`).
 
 use crate::types::{TaskKind, B32};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -74,6 +82,10 @@ pub fn b2_kind(kind: TaskKind, depth: u8) -> Option<&'static str> {
 pub const NODE_CALL_BYTES: u64 = 6 << 30;
 /// Peak footprint kept back for the `b2verify root` check, which runs beside the node calls.
 pub const ROOT_CALL_BYTES: u64 = 10 << 30;
+/// Memory budgeted for one persistent `b2verify serve` worker for its whole life: it holds the
+/// plan and the root verifier (every shape, 9.57 GB peak in the b2 measurements, 8.9 GB measured
+/// for `serve`), and serves root checks too, so no separate root reserve is kept.
+pub const SERVE_WORKER_BYTES: u64 = 10 << 30;
 /// Upper bound on the System B verification workers [`auto_workers`] picks.
 pub const MAX_WORKERS: usize = 16;
 
@@ -86,6 +98,14 @@ pub fn auto_workers(cores: usize, mem: Option<u64>) -> usize {
         Some(m) => (m.saturating_sub(ROOT_CALL_BYTES) / NODE_CALL_BYTES) as usize,
         None => 1,
     };
+    cores.min(by_mem).clamp(1, MAX_WORKERS)
+}
+
+/// Persistent workers for a host of `cores` processors and `mem` bytes of available memory: as
+/// many as the memory holds at [`SERVE_WORKER_BYTES`] each, between 1 and [`MAX_WORKERS`] (and
+/// not above `cores`). With the memory unknown: one.
+pub fn auto_serve_workers(cores: usize, mem: Option<u64>) -> usize {
+    let by_mem = mem.map_or(1, |m| (m / SERVE_WORKER_BYTES) as usize);
     cores.min(by_mem).clamp(1, MAX_WORKERS)
 }
 
@@ -113,6 +133,18 @@ pub struct B2Config {
     /// Start each call in its own process group, so a timeout kills what it started too. Off under
     /// a supervisor that watches its own process group (a memory guard).
     pub own_group: bool,
+    /// Persistent `b2verify serve` workers (at most `max_running`) instead of one process a call.
+    /// `timeout` is then the time one check may take; loading the plan has [`Self::start_timeout`].
+    pub serve: bool,
+    /// The time a serve worker may take to load the plan and print `READY`.
+    pub start_timeout: Duration,
+}
+
+impl B2Config {
+    /// A one-shot configuration (one process a call), as before the persistent pool.
+    pub fn one_shot(bin: PathBuf, plan: PathBuf, rate: u32, work: PathBuf, timeout: Duration, max_running: usize, own_group: bool) -> Self {
+        Self { bin, plan, rate, work, timeout, max_running, own_group, serve: false, start_timeout: Duration::from_secs(600) }
+    }
 }
 
 /// Why a call was rejected (for logs and tests).
@@ -124,6 +156,59 @@ pub enum B2Reject {
     Spawn(String),
     Timeout,
     Exit(Option<i32>, String),
+    /// A serve worker failed to start, died, or answered out of protocol (it is killed).
+    Worker(String),
+}
+
+/// One persistent `b2verify serve` process: its stdin, and its stdout lines from a reader thread.
+struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    own_group: bool,
+}
+
+impl Worker {
+    fn start(cfg: &B2Config) -> Result<Self, B2Reject> {
+        let mut cmd = Command::new(&cfg.bin);
+        cmd.arg("serve").arg(&cfg.plan).arg(cfg.rate.to_string()).arg("0");
+        if cfg.own_group {
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        }
+        // stderr goes to the bundler's own log (plan errors, panics).
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| B2Reject::Spawn(e.to_string()))?;
+        let stdin = child.stdin.take().unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("b2serve-out".into())
+            .spawn(move || {
+                for l in BufReader::new(out).lines() {
+                    let Ok(l) = l else { return };
+                    if tx.send(l).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| B2Reject::Spawn(e.to_string()))?;
+        let mut w = Worker { child, stdin, lines, own_group: cfg.own_group };
+        match w.lines.recv_timeout(cfg.start_timeout) {
+            Ok(l) if l.trim() == "READY" => Ok(w),
+            Ok(l) => Err(B2Reject::Worker(format!("expected READY, got {l:?}"))),
+            Err(RecvTimeoutError::Timeout) => Err(B2Reject::Worker("no READY before the start timeout".into())),
+            Err(RecvTimeoutError::Disconnected) => Err(B2Reject::Worker(format!("exited before READY ({:?})", w.child.try_wait().ok().flatten()))),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.own_group {
+            let _ = Command::new("kill").arg("-KILL").arg(format!("-{}", self.child.id())).status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 pub struct B2Process {
@@ -131,12 +216,47 @@ pub struct B2Process {
     running: Mutex<usize>,
     free: Condvar,
     seq: AtomicU64,
+    /// Serve workers not in use (at most `max_running`); a worker in use is held by its call.
+    idle: Mutex<Vec<Worker>>,
+    /// Serve workers started over the process's life (restarts included), for logs and tests.
+    started: AtomicU64,
 }
 
 impl B2Process {
     pub fn new(cfg: B2Config) -> std::io::Result<Self> {
         std::fs::create_dir_all(&cfg.work)?;
-        Ok(Self { cfg, running: Mutex::new(0), free: Condvar::new(), seq: AtomicU64::new(0) })
+        // Serve job lines are split on whitespace.
+        if cfg.serve && cfg.work.to_string_lossy().chars().any(char::is_whitespace) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "b2 work directory must not contain whitespace"));
+        }
+        Ok(Self { cfg, running: Mutex::new(0), free: Condvar::new(), seq: AtomicU64::new(0), idle: Mutex::new(Vec::new()), started: AtomicU64::new(0) })
+    }
+
+    /// Serve workers started so far (each restart counts).
+    pub fn workers_started(&self) -> u64 {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    /// Start serve workers until `n` (at most `max_running`) are idle, one after another; the
+    /// first error is returned (a `b2verify` without `serve` fails here, before any check).
+    pub fn warm(&self, n: usize) -> Result<(), B2Reject> {
+        if !self.cfg.serve {
+            return Ok(());
+        }
+        let n = n.min(self.cfg.max_running.max(1));
+        loop {
+            let _slot = self.slot();
+            if self.idle.lock().unwrap().len() >= n {
+                return Ok(());
+            }
+            let w = self.start_worker()?;
+            self.idle.lock().unwrap().push(w);
+        }
+    }
+
+    fn start_worker(&self) -> Result<Worker, B2Reject> {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        Worker::start(&self.cfg)
     }
 
     /// `b2verify node` on a task proof. Every B proof must state `statement` as its public digest
@@ -167,6 +287,14 @@ impl B2Process {
         let _clean = Cleanup(vec![fi.clone(), fp.clone()]);
         std::fs::write(&fi, inout).map_err(|e| B2Reject::Spawn(e.to_string()))?;
         std::fs::write(&fp, proof).map_err(|e| B2Reject::Spawn(e.to_string()))?;
+        if self.cfg.serve {
+            // Serve workers hold a mode-0 plan (the only mode `recbench vplan` writes); the
+            // one-shot call refuses another mode byte too (b2verify exit 2).
+            if mode != 0 {
+                return Err(B2Reject::Exit(Some(2), format!("mode {mode}: serve workers hold a mode-0 plan")));
+            }
+            return self.serve_call(op, kind, &fi, &fp, digest);
+        }
         let mut cmd = Command::new(&self.cfg.bin);
         cmd.arg(op).arg(&self.cfg.plan).arg(self.cfg.rate.to_string()).arg(mode.to_string()).arg(kind).arg(&fi).arg(&fp);
         if let Some(d) = digest {
@@ -207,6 +335,46 @@ impl B2Process {
         } else {
             Err(B2Reject::Exit(status.code(), stdout.trim().to_string()))
         }
+    }
+
+    /// One check on a serve worker (the caller holds a slot). Only an `ACCEPT` line naming this
+    /// call's proof file passes; a `REJECT` line rejects and keeps the worker; anything else (no
+    /// answer in time, the worker gone, an unexpected line) rejects and kills the worker, and the
+    /// next call starts a new one.
+    fn serve_call(&self, op: &str, kind: &str, fi: &std::path::Path, fp: &std::path::Path, digest: Option<&B32>) -> Result<(), B2Reject> {
+        let popped = self.idle.lock().unwrap().pop();
+        let mut w = match popped {
+            Some(w) => w,
+            None => self.start_worker()?,
+        };
+        // A line left over from an earlier exchange would be a protocol fault: drop the worker.
+        if let Ok(l) = w.lines.try_recv() {
+            return Err(B2Reject::Worker(format!("unexpected line {l:?}")));
+        }
+        let fp_s = fp.to_string_lossy().into_owned();
+        let mut job = format!("{op} {kind} {} {fp_s}", fi.to_string_lossy());
+        if let Some(d) = digest {
+            job.push(' ');
+            job.push_str(&d.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+        if writeln!(w.stdin, "{job}").and_then(|_| w.stdin.flush()).is_err() {
+            return Err(B2Reject::Worker("worker stdin closed".into()));
+        }
+        let line = match w.lines.recv_timeout(self.cfg.timeout) {
+            Ok(l) => l,
+            Err(RecvTimeoutError::Timeout) => return Err(B2Reject::Timeout),
+            Err(RecvTimeoutError::Disconnected) => return Err(B2Reject::Worker("worker exited".into())),
+        };
+        let line = line.trim().to_string();
+        let answer = if line.starts_with("ACCEPT ") && line.ends_with(&fp_s) {
+            Ok(())
+        } else if line.starts_with("REJECT ") && (line.contains(&format!("{fp_s}:")) || line.starts_with("REJECT job:")) {
+            Err(B2Reject::Exit(Some(1), line))
+        } else {
+            return Err(B2Reject::Worker(format!("unexpected answer {line:?}")));
+        };
+        self.idle.lock().unwrap().push(w);
+        answer
     }
 
     fn slot(&self) -> SlotGuard<'_> {

@@ -14,7 +14,7 @@ fn script(name: &str, body: &str) -> (B2Process, PathBuf) {
     let bin = dir.join("b2verify");
     std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let cfg = B2Config { bin, plan: dir.clone(), rate: 2, work: dir.join("work"), timeout: Duration::from_millis(800), max_running: 1, own_group: true };
+    let cfg = B2Config { bin, plan: dir.clone(), rate: 2, work: dir.join("work"), timeout: Duration::from_millis(800), max_running: 1, own_group: true, serve: false, start_timeout: Duration::from_secs(5) };
     (B2Process::new(cfg).unwrap(), dir)
 }
 
@@ -150,6 +150,11 @@ fn workers_follow_cores_and_memory() {
     assert_eq!(auto_workers(4, Some(1024 * G)), 4, "cores bound it");
     assert_eq!(auto_workers(256, Some(4096 * G)), MAX_WORKERS);
     assert_eq!(auto_workers(0, Some(1024 * G)), 1);
+    assert_eq!(auto_serve_workers(16, None), 1, "serve, memory unknown: one");
+    assert_eq!(auto_serve_workers(16, Some(5 * G)), 1, "serve: always at least one");
+    assert_eq!(auto_serve_workers(16, Some(3 * SERVE_WORKER_BYTES + G)), 3, "serve: 10 GB a worker, no root reserve");
+    assert_eq!(auto_serve_workers(2, Some(1024 * G)), 2);
     let (cores, _) = host_capacity();
     assert!(cores >= 1);
 }
+
