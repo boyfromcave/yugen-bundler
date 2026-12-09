@@ -1037,10 +1037,14 @@ impl Reservations {
     }
 }
 
-/// 16 unpredictable bytes: the standard library's per-process random hash keys, a counter and the
-/// clock, through SHA-256.
+/// 16 unpredictable bytes: the operating system's random source where there is one, else the
+/// standard library's random hash keys, a counter and the clock, through SHA-256.
 fn token() -> [u8; 16] {
     use std::hash::{BuildHasher, Hasher};
+    let mut os = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut os)).is_ok() {
+        return os;
+    }
     static N: AtomicUsize = AtomicUsize::new(0);
     let mut seed = Vec::new();
     for _ in 0..4 {
@@ -1082,19 +1086,20 @@ fn reserve_route<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, rc:
     let route = match v["route"].as_str() {
         Some("leaf") => bundler_proto::Route::Leaf,
         Some("deposit") => bundler_proto::Route::Deposit,
-        _ => return fail(req, 200, bad("route: leaf or deposit")),
+        _ => return fail(req, 400, bad("route: leaf or deposit")),
     };
     let record = v["record"].as_str().and_then(unhex);
     let lens: Option<Vec<u64>> = v["proof_len"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect());
     let size = v["size"].as_u64().map(|n| n as usize);
     let sha = v["sha256"].as_str().and_then(parse_sha256);
     let (Some(record), Some(lens), Some(size), Some(sha)) = (record, lens, size, sha) else {
-        return fail(req, 200, bad("record, proof_len [a, b], size and sha256 required"));
+        return fail(req, 400, bad("record, proof_len [a, b], size and sha256 required"));
     };
-    let [la, lb] = lens[..] else { return fail(req, 200, bad("proof_len: two lengths")) };
+    let [la, lb] = lens[..] else { return fail(req, 400, bad("proof_len: two lengths")) };
     // The upload's size is bounded and must hold at least the record and both proofs.
-    if size == 0 || size > cfg.binary_body_max || (size as u64) < la + lb + record.len() as u64 {
-        return fail(req, 200, bad("size out of range"));
+    let least = la.checked_add(lb).and_then(|x| x.checked_add(record.len() as u64));
+    if size == 0 || size > cfg.binary_body_max || least.is_none_or(|l| (size as u64) < l) {
+        return fail(req, 400, bad("size out of range"));
     }
     let answer = |req: R, nf1: Hash32, reason: Option<bundler_proto::TransferRefusal>, extra: Value| {
         let mut r = json!({"nf1": nf1.to_string(), "route": route, "accepted": reason.is_none(), "reason": reason});
@@ -1103,32 +1108,54 @@ fn reserve_route<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, rc:
         }
         req.respond(200, envelope(true, Value::Null, Ok(r)))
     };
-    // The client's and the listener's reservation caps.
+    // The client's and the listener's reservation caps, and the client's pending cap (its
+    // pending transfers and live reservations together): checked here and again at the insert.
+    let caps = |rs: &Reservations| -> Result<(), bool> {
+        let mine = rs.by_token.values().filter(|r| r.client == client).count();
+        if rs.by_token.len() >= rc.max {
+            return Err(false);
+        }
+        let pending = match (cfg.pending_per_client, client) {
+            (1.., Some(ip)) => guards.pending.lock().unwrap().get(&ip).map_or(0, |e| e.nfs.len() + e.reserved),
+            _ => 0,
+        };
+        if mine >= rc.per_client.max(1) || (cfg.pending_per_client > 0 && mine + pending >= cfg.pending_per_client) {
+            return Err(true);
+        }
+        Ok(())
+    };
+    let over = |req: R, client_cap: bool| {
+        if client_cap {
+            fail(req, 429, limited("too many reservations or pending transfers"))
+        } else {
+            answer(req, Hash32([0; 32]), Some(bundler_proto::TransferRefusal::Busy), json!({}))
+        }
+    };
     {
         let mut rs = guards.reservations.lock().unwrap();
         rs.prune();
-        let mine = rs.by_token.values().filter(|r| r.client == client).count();
-        if rs.by_token.len() >= rc.max {
+        if let Err(c) = caps(&rs) {
             drop(rs);
-            return answer(req, Hash32([0; 32]), Some(bundler_proto::TransferRefusal::Busy), json!({}));
-        }
-        if mine >= rc.per_client.max(1) {
-            drop(rs);
-            return fail(req, 429, limited("too many reservations"));
+            return over(req, c);
         }
     }
     let checked = bundler_proto::with_client(client, || api.reserve_check(route, &record, [la, lb]));
     let nf1 = match checked {
         Ok(n) => n,
-        Err(why) => {
+        Err((nf1, why)) => {
             // A refusal costs the client the submit cost, as a refused submission does.
             if let (Some(rl), Some(ip)) = (&cfg.rate, client) {
                 guards.charge(ip, rl, rl.submit_cost);
             }
-            return answer(req, Hash32([0; 32]), Some(why), json!({}));
+            return answer(req, nf1.unwrap_or(Hash32([0; 32])), Some(why), json!({}));
         }
     };
     let mut rs = guards.reservations.lock().unwrap();
+    rs.prune();
+    if let Err(c) = caps(&rs) {
+        drop(rs);
+        return over(req, c);
+    }
     // One live reservation per nf_1: a second one (a double spend, or the same transfer twice) waits.
     if rs.by_token.values().any(|r| r.nf1 == nf1) {
         drop(rs);

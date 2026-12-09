@@ -271,15 +271,28 @@ Content-Length: <= 65,536
  "sha256": "<64 hex: SHA-256 of those bytes>"}
 ```
 
-Checks, in order, none reading a proof: the listener's caps (`--reserve-max` live reservations in
-all, `busy` past it; `--reserve-per-client` per client, HTTP `429` past it); the planner's lag
-(`busy`); the record decodes and matches the route (`malformed`, `wrong-route`); its anchor is in
-the window (`anchor-window`); no nullifier is spent (`spent`); the declared proof lengths are within
-the consensus maxima (`malformed`); the fee pays for the declared weight (`fee-too-low`); no
-nullifier is held by another transfer it does not out-pay (`conflict`) or by itself (`duplicate`);
-no live reservation holds the same `nf_1` (`conflict`); `size` holds the record and both proofs
-and is at most 1,835,008. A client banned for bad proofs gets `busy`. A refusal costs the client
-the submit cost of its rate bucket, as a refused submission does.
+Checks, in order, none reading a proof:
+
+1. The request itself. Answered with an HTTP error status and a JSON-RPC error envelope
+   (`{"jsonrpc":"2.0","error":{"code":...,"message":...},"id":null}`), no `result`: `411` no
+   length, `413` body over 64 KiB, `400` not JSON, `route` not `leaf` or `deposit`, a field
+   missing or malformed, `proof_len` not two numbers, or `size` that is zero, over 1,835,008 or
+   smaller than the record plus both proof lengths. Also `401` (credential) and `429` (request
+   token) as on every request.
+2. Caps. `429` with an error envelope when the client holds `--reserve-per-client` live
+   reservations, or when its live reservations and pending transfers together reach the listener's
+   pending cap. `--reserve-max` live reservations in all: `result` with `reason` `busy`.
+3. Cheap checks, answered as `result` with `accepted: false` and `reason` (the `submittransfer`
+   values, `nf1` filled in when the record decoded): a client banned for bad proofs or a planner
+   lagging at its bound (`busy`); the record decodes and matches the route (`malformed`,
+   `wrong-route`); its anchor is in the window (`anchor-window`); no nullifier is spent (`spent`);
+   the declared proof lengths are within the consensus maxima (`malformed`); the fee pays for the
+   declared weight (`fee-too-low`); no nullifier is held by another transfer it does not out-pay
+   (`conflict`) or by itself (`duplicate`). A refusal here costs the client the submit cost of its
+   rate bucket, as a refused submission does.
+4. No live reservation holds the same `nf_1` (`conflict`); the caps of step 2 again.
+
+A bundler without the cheap checks answers `wrong-route`.
 
 Answer (HTTP 200, JSON-RPC 2.0 envelope, `id` null):
 
@@ -304,7 +317,8 @@ X-Yugen-Sha256: <optional; if sent, must be the reserved digest>
 ```
 
 Refused before the body is read: an unknown or expired reservation, or one made by another client
-(`404`); a `Content-Length` other than the reserved size, or a declared digest other than the
+(`404` in every case, so a token's existence is never revealed); the per-client limits of the
+binary route (`429`); a `Content-Length` other than the reserved size, or a declared digest other than the
 reserved one (`400`). A reservation is used once, whatever the outcome. The body must hash to the
 reserved digest (`400`, nothing submitted). It is then submitted exactly as the binary route
 submits (same checks, answers and per-client limits), and the answer is that route's. An upload
@@ -350,7 +364,7 @@ binary route or `submittransfer`.
 feeds synthetic transfers of real size (System A proof 650,000 bytes, System B 760,000; mock
 proofs, so no proof verification time) at a fixed rate from 16 submitting threads, once with the
 proofs held in the core (today) and once through the intake (disk blob store and disk event log).
-A counting allocator measures the heap. Measured 2026-12-09 on an Apple laptop (APFS, where a sync
+A counting allocator measures the heap. Measured 2026-12-08 on a laptop (APFS, where a sync
 is a full flush), 15 s per run:
 
 | Path | Rate | Admitted | Peak heap | Bundler copies per transfer | Admission p50 / p99 | Arrival to planner avg / max | Log hop avg / max | Blobs on disk |

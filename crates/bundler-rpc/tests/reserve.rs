@@ -91,7 +91,8 @@ fn cheap_check_refusals_and_one_reservation_per_nf1() {
     assert_eq!(v["result"]["reason"], "conflict");
     // A size that cannot hold the declared proofs.
     let body = json!({"route": "leaf", "record": hexs(&t[..64]), "proof_len": [1000, 2000], "size": 400, "sha256": hexs(&[0; 32])}).to_string();
-    let (_, v) = send(&a, "/v1/reserve", &format!("Content-Length: {}\r\n", body.len()), body.as_bytes());
+    let (st, v) = send(&a, "/v1/reserve", &format!("Content-Length: {}\r\n", body.len()), body.as_bytes());
+    assert_eq!(st, 400);
     assert!(v["error"].is_object());
     hd.shutdown();
 }
@@ -145,5 +146,22 @@ fn a_refused_reservation_costs_the_submit_cost() {
     let a = hd.addr().to_string();
     assert_eq!(reserve(&a, &tx(0xfe)).1["result"]["reason"], "fee-too-low");
     assert_eq!(reserve(&a, &tx(0x81)).0, 429);
+    hd.shutdown();
+}
+
+#[test]
+fn the_pending_cap_counts_reservations_and_bad_requests_are_400() {
+    let (_, hd) = start(Config { pending_per_client: 1, ..wallet(ReserveConfig::default()) });
+    let a = hd.addr().to_string();
+    let p = reserve(&a, &tx(0x91)).1["result"]["upload"].as_str().unwrap().to_string();
+    // One pending slot: taken by the live reservation.
+    assert_eq!(reserve(&a, &tx(0x92)).0, 429);
+    assert_eq!(upload(&a, &p, &tx(0x91)).0, 200);
+    // Now held as a pending transfer: still no room.
+    assert_eq!(reserve(&a, &tx(0x93)).0, 429);
+    let body = json!({"route": "bundle"}).to_string();
+    assert_eq!(send(&a, "/v1/reserve", &format!("Content-Length: {}\r\n", body.len()), body.as_bytes()).0, 400);
+    let body = json!({"route": "leaf", "record": hexs(&[1; 64]), "proof_len": [u64::MAX, 2], "size": 400, "sha256": hexs(&[0; 32])}).to_string();
+    assert_eq!(send(&a, "/v1/reserve", &format!("Content-Length: {}\r\n", body.len()), body.as_bytes()).0, 400);
     hd.shutdown();
 }

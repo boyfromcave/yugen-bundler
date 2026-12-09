@@ -88,16 +88,16 @@ impl BundlerApi for MockApi {
 
     /// The mock's cheap checks: a record of at least 32 bytes is the `nf_1` a transaction starting
     /// with it gets ([`mock_nf1`]); one first byte 0xfe pays too little; a held `nf_1` is a duplicate.
-    fn reserve_check(&self, _route: Route, record: &[u8], _len: [u64; 2]) -> Result<Hash32, TransferRefusal> {
+    fn reserve_check(&self, _route: Route, record: &[u8], _len: [u64; 2]) -> Result<Hash32, (Option<Hash32>, TransferRefusal)> {
         if record.len() < 32 {
-            return Err(TransferRefusal::Malformed);
-        }
-        if record[0] == 0xfe {
-            return Err(TransferRefusal::FeeTooLow);
+            return Err((None, TransferRefusal::Malformed));
         }
         let nf1 = mock_nf1(record);
+        if record[0] == 0xfe {
+            return Err((Some(nf1), TransferRefusal::FeeTooLow));
+        }
         if self.state.lock().unwrap().transfers.contains_key(&nf1) {
-            return Err(TransferRefusal::Duplicate);
+            return Err((Some(nf1), TransferRefusal::Duplicate));
         }
         Ok(nf1)
     }

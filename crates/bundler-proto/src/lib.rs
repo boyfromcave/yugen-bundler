@@ -68,9 +68,11 @@ pub trait BundlerApi: Send + Sync + 'static {
     /// record alone (`transfer || vout || vin`, §15.1) and its declared proof lengths: decoding and
     /// route, the fee for its weight, the anchor window, nullifiers spent or held, proof size limits,
     /// capacity. `Ok(nf1)` when an upload may follow. Never checks a proof.
-    fn reserve_check(&self, route: Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, TransferRefusal> {
+    /// `Err((nf1 when known, reason))`. The default (a bundler without the check) refuses every
+    /// record as `wrong-route`, so a wallet falls back to another route instead of retrying.
+    fn reserve_check(&self, route: Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, (Option<Hash32>, TransferRefusal)> {
         let _ = (route, record, proof_len);
-        Err(TransferRefusal::Busy)
+        Err((None, TransferRefusal::WrongRoute))
     }
     /// The miner known by `payout` leaves: its leases are released at once (autoscaling). Returns
     /// whether such a miner was registered.
