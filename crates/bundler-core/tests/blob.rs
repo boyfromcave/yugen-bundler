@@ -101,6 +101,10 @@ fn sweep_removes_unreferenced_after_grace() {
         let keep: HashSet<_> = [live].into_iter().collect();
         // Younger than the grace: kept (an intake may not have handed it on yet).
         assert_eq!(sweep(&*s, &keep, Duration::from_secs(60)), 0);
+        // A put of a held key restarts its grace.
+        std::thread::sleep(Duration::from_millis(30));
+        s.put(&[2u8; 10]).unwrap();
+        assert_eq!(sweep(&*s, &keep, Duration::from_millis(20)), 0);
         assert_eq!(sweep(&*s, &keep, Duration::ZERO), 1);
         assert!(s.contains(&live));
         assert!(!s.contains(&dead));

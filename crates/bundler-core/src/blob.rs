@@ -40,6 +40,9 @@ pub fn key_parse(s: &str) -> Option<BlobKey> {
     if s.len() != 64 {
         return None;
     }
+    if !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return None;
+    }
     let mut k = [0u8; 32];
     for (i, out) in k.iter_mut().enumerate() {
         *out = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
@@ -168,7 +171,9 @@ impl BlobStore for DiskBlobStore {
         let n = bytes.len() as u64;
         {
             let mut ix = self.lock();
-            if ix.sizes.contains_key(&k) {
+            if let Some(e) = ix.sizes.get_mut(&k) {
+                // Held already: stored again now, so a sweep's grace counts from this put.
+                e.1 = SystemTime::now();
                 return Ok(k);
             }
             if ix.bytes + ix.pending + n > self.capacity {
@@ -188,9 +193,12 @@ impl BlobStore for DiskBlobStore {
             f.write_all(bytes)?;
             f.sync_all()?;
             drop(f);
+            // Renamed under the index lock: a reader removing a damaged copy never races it.
+            let _ix = self.lock();
             std::fs::rename(&tmp, &path).inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
             })?;
+            drop(_ix);
             // The rename itself is durable once the directory is synced.
             if let Ok(d) = std::fs::File::open(shard) {
                 let _ = d.sync_all();
@@ -217,8 +225,14 @@ impl BlobStore for DiskBlobStore {
             Err(e) => return Err(e.into()),
         };
         if &blob_key(&bytes) != key {
-            let _ = std::fs::remove_file(&path);
-            self.forget(key);
+            // Removed only if the file is still the damaged one (a put may have replaced it since).
+            let mut ix = self.lock();
+            if std::fs::read(&path).is_ok_and(|b| &blob_key(&b) != key) {
+                let _ = std::fs::remove_file(&path);
+                if let Some((n, _)) = ix.sizes.remove(key) {
+                    ix.bytes -= n;
+                }
+            }
             return Err(BlobError::Corrupt);
         }
         Ok(Some(bytes))
@@ -267,7 +281,8 @@ impl BlobStore for MemBlobStore {
     fn put(&self, bytes: &[u8]) -> Result<BlobKey, BlobError> {
         let k = blob_key(bytes);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0.contains_key(&k) {
+        if let Some(e) = g.0.get_mut(&k) {
+            e.1 = std::time::Instant::now();
             return Ok(k);
         }
         if g.1 + bytes.len() as u64 > self.capacity {
