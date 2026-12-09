@@ -14,6 +14,7 @@
 //! The core is sans-IO and deterministic: every call takes the caller's clock in milliseconds.
 
 pub mod api;
+pub mod blob;
 pub mod b2proc;
 pub mod bundler;
 pub mod chain;
