@@ -234,6 +234,11 @@ pub struct Bundler<V> {
     /// T-1: the parentless nodes the last cut left out of its cap (alone, near expiry, or over a
     /// limit): they go out as they are.
     cut_left: BTreeSet<NodeId>,
+    /// The last cap `plan_cap` planned: (root, merge levels, children, transfers, children still
+    /// being proved), for the cut and cap timing lines.
+    last_plan: Option<(NodeId, u8, usize, usize, usize)>,
+    /// Stage timing lines for the owner to print (`drain_log`).
+    pub timing: crate::timing::TimingLog,
     relayed: Option<(B32, u64, Ms)>,
     events: Vec<Event>,
     /// Notices to miners about their leases (C-28), drained by the owner.
@@ -294,6 +299,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             last_cut_ms: 0,
             cut_for_ms: 0,
             cut_left: BTreeSet::new(),
+            last_plan: None,
+            timing: Default::default(),
             relayed: None,
             events: Vec::new(),
             notices: Vec::new(),
@@ -319,6 +326,11 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
 
     /// The long-poll sequence: it moves whenever a task becomes ready.
     /// Notices to miners (withdrawal, expiry, completed record cells), oldest first (C-28).
+    /// The stage timing lines queued since the last call (see [`crate::timing`]).
+    pub fn drain_log(&mut self) -> Vec<String> {
+        self.timing.drain()
+    }
+
     pub fn drain_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
     }
@@ -361,6 +373,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             }
         }
         self.last_block_ms = now;
+        self.timing.block(b.height);
         let cfg = self.cfg.clone();
         let (mined, dropped) = self.mempool.connect(&cfg, &self.chain, &b.applied, &b.spent_other);
         for nf1 in mined {
@@ -1315,7 +1328,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             return false;
         }
         let depths: Vec<u8> = chosen.iter().map(|id| self.nodes[id].depth).collect();
-        let (groups, _) = Self::huffman(&depths);
+        let (groups, root_depth) = Self::huffman(&depths);
+        let levels = root_depth.saturating_sub(depths.iter().copied().min().unwrap_or(0));
+        let plan_transfers: usize = chosen.iter().map(|id| self.nodes[id].leaves.len()).sum();
+        let plan_proving = chosen.iter().filter(|id| self.nodes[id].in_flight()).count();
         let mut made: Vec<NodeId> = Vec::new();
         let mut fresh = false;
         for g in &groups {
@@ -1351,6 +1367,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         for m in made.iter().rev() {
             let rem = self.nodes[m].parent.map_or(0, |p| self.nodes[&p].remaining_ms + step);
             self.nodes.get_mut(m).unwrap().remaining_ms = rem;
+        }
+        if let Some(root) = made.last() {
+            self.last_plan = Some((*root, levels, chosen.len(), plan_transfers, plan_proving));
         }
         if fresh {
             self.stats.caps_planned += 1;
@@ -1433,17 +1452,40 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     }
 
     /// T-1: the next block deadline: the last block's arrival plus whole block intervals, the first
-    /// one still ahead.
+    /// one still ahead that a cut can reach (see [`Self::next_cut_target`]).
     pub fn deadline(&self, now: Ms) -> Option<Ms> {
+        self.next_deadline(now, 0, self.cut_lead())
+    }
+
+    /// The first deadline after `max(now, after)` whose cut time (`deadline - lead`) is not before the
+    /// last block. A deadline whose cut time is before the last block's arrival cannot be met: its cut
+    /// would be made at the block's arrival with whatever is proven then and its root would still
+    /// reach the node after that deadline (the lead says so). Such a deadline is skipped and the
+    /// pending work aims at the next one, which it reaches no later. With the lead under one block
+    /// interval no deadline is skipped (the rule as before).
+    fn next_deadline(&self, now: Ms, after: Ms, lead: Ms) -> Option<Ms> {
         if !self.deadline_active() {
             return None;
         }
         let i = self.cfg.block_interval_ms.max(1);
         let mut d = self.last_block_ms + i;
-        if d <= now {
-            d += (now - d) / i * i + i;
+        // The first reachable deadline after this block.
+        while d < self.last_block_ms + lead {
+            d += i;
+        }
+        let floor = now.max(after);
+        if d <= floor {
+            d += (floor - d) / i * i + i;
         }
         Some(d)
+    }
+
+    /// T-1: the deadline the next cut is for: the first reachable deadline not cut yet. Cuts are made
+    /// in deadline order, so a deadline at or before the last cut's is done (a dying cut cap resets
+    /// the last cut, so its deadline is cut again).
+    pub fn next_cut_target(&self, now: Ms) -> Option<(Ms, Ms)> {
+        let lead = self.cut_lead();
+        self.next_deadline(now, self.cut_for_ms, lead).map(|d| (d, lead))
     }
 
     /// T-1: the predicted time from a cut to a delivered root: one level of proofs for the sub-bundles
@@ -1479,10 +1521,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.flight.iter().filter(|id| self.nodes.get(*id).is_some_and(|n| n.is_cap() && n.in_flight() && n.parent.is_none())).count()
     }
 
-    fn deadline_cut_due(&mut self, now: Ms) -> bool {
-        let Some(d) = self.deadline(now) else { return false };
+    /// The deadline a cut is due for now, if any, with the lead it was computed with.
+    fn deadline_cut_due(&mut self, now: Ms) -> Option<(Ms, Ms)> {
         // One cut a deadline; not bounded by `cap_flight_max`, which bounds the trigger caps.
-        d != self.cut_for_ms && now + self.cut_lead() >= d
+        self.next_cut_target(now).filter(|(d, lead)| now + lead >= *d)
     }
 
     /// T-1: whether a proven parentless node may be offered for delivery. With the deadline cut on,
@@ -1499,7 +1541,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         if !self.cfg.node_bundle {
             return;
         }
-        if self.deadline_cut_due(now) {
+        if let Some((target, lead)) = self.deadline_cut_due(now) {
             self.build_subs(now, true);
             self.build_merges(now);
             let mut frontier = self.uncapped();
@@ -1508,12 +1550,15 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
 
                 self.last_cap_try_ms = now;
                 self.last_cut_ms = now;
-                self.cut_for_ms = self.deadline(now).unwrap();
+                self.cut_for_ms = target;
                 self.stats.cap_triggers[CapTrigger::Deadline as usize] += 1;
+                let covered = frontier.len();
+                self.last_plan = None;
                 let planned = self.plan_cap(now, true);
                 if planned {
                     self.last_cap_ms = now;
                 }
+                self.log_cap(now, "deadline", Some((target, lead)), covered);
                 // Left out: everything when no cap could be planned (a lone node among them), and a
                 // node too near its anchor's expiry to be merged. A node left over by a size limit
                 // waits for the next cut, which takes it with what arrives meanwhile.
@@ -1531,7 +1576,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             // With the deadline cut on, a trigger cap (full tree, latency backstop) also takes the
             // nodes being proved, as the cut does.
             let with_flight = self.deadline_active();
+            self.last_plan = None;
             if self.plan_cap(now, with_flight) {
+                let covered = self.last_plan.map_or(0, |p| p.2);
+                self.log_cap(now, &format!("{t:?}").to_lowercase(), self.next_cut_target(now), covered);
                 self.stats.cap_triggers[t as usize] += 1;
                 self.stats.max_uncapped_wait_ms = self.stats.max_uncapped_wait_ms.max(wait);
                 self.last_cap_ms = now;
@@ -1540,6 +1588,26 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         if self.cfg.idle_drain && !self.deadline_active() {
             self.drain(now);
         }
+    }
+
+    /// One line a cut or cap: the deadline it aims at, the nodes it covers and the predicted
+    /// critical path (a level of proofs for children still being proved, one a merge level, then
+    /// `deliver_margin_ms`).
+    fn log_cap(&mut self, now: Ms, why: &str, target: Option<(Ms, Ms)>, covered: usize) {
+        let step = self.cfg.predicted.b_internal_ms + self.cfg.predicted.b_top_ms + 2 * self.cfg.handoff_ms;
+        let aim = target.map_or("-".into(), |(d, lead)| format!("{} lead_ms={lead}", d.saturating_sub(now)));
+        let line = match self.last_plan {
+            Some((_, levels, kids, transfers, proving)) => {
+                let crit = (levels as u64 + (proving > 0) as u64) * step;
+                format!(
+                    "timing cut trigger={why} deadline_in_ms={aim} frontier_nodes={covered} cap_children={kids} proving={proving} transfers={transfers} levels={levels} crit_path_ms={crit} deliver_margin_ms={} predicted_root_ms={}",
+                    self.cfg.deliver_margin_ms,
+                    crit + self.cfg.deliver_margin_ms
+                )
+            }
+            None => format!("timing cut trigger={why} deadline_in_ms={aim} frontier_nodes={covered} cap=none"),
+        };
+        self.timing.line(line);
     }
 
     // --------------------------------------------------------------- task DAG
@@ -1581,6 +1649,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 l.expired = true;
                 l.timed_out = true;
                 self.stats.leases_expired += 1;
+                self.timing.lease_expired();
                 self.notices.push(Notice { task: id, miner: l.miner, kind: NoticeKind::Expired });
                 if let Some(m) = self.miners.get_mut(&l.miner) {
                     m.missed += 1;
@@ -1673,7 +1742,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if !t.leases.is_empty() && !speculative && !t.paired() {
                 self.stats.reassigned += 1;
             }
-            t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false, received: false });
+            t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false, received: false, received_ms: 0 });
             (t.node, t.kind)
         };
         self.ready.remove(&tid);
@@ -2329,11 +2398,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             }
         }
         // T-1: the next deadline cut (and the deadline itself, after which the next one is due).
-        if let Some(d) = self.deadline(now) {
+        if let Some((d, lead)) = self.next_cut_target(now) {
             // A cut time already reached is acted on by the next poll (an arrival polls), not a timer.
-            if d != self.cut_for_ms {
-                put(d.saturating_sub(self.cut_lead()));
-            }
+            put(d.saturating_sub(lead));
             put(d);
         }
         if any_top >= 2 && !self.deadline_active() {
@@ -2354,7 +2421,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             Err(r) => return r,
         };
         let (mode, depth) = { let n = &self.nodes[&self.tasks[&tid].node]; (n.mode, n.depth) };
-        if proof.len() as u64 > params::PROOF_BYTES_MAX || !self.v.verify_task_at(kind, mode, depth, &stmt, &proof) {
+        let ok = proof.len() as u64 <= params::PROOF_BYTES_MAX && self.v.verify_task_at(kind, mode, depth, &stmt, &proof);
+        self.note_proof(now, tid, li, kind, depth, ok, None, None);
+        if !ok {
             return self.proof_invalid(now, tid, mid, desig);
         }
         self.proof_valid(now, tid, mid, li, kind, desig, proof)
@@ -2373,6 +2442,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         // lease (the compounding the 2026-12-08 record names).
         if let Some(l) = self.tasks.get_mut(&tid).and_then(|t| t.leases.get_mut(li)) {
             l.received = true;
+            l.received_ms = now;
         }
         let (auth_mode, depth) = self.tasks.get(&tid).and_then(|t| self.nodes.get(&t.node)).map_or((0, 0), |n| (n.mode, n.depth));
         Ok(PendingProof { tid, mid, kind, statement, auth_mode, depth, proof })
@@ -2383,10 +2453,17 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// miner no longer holds is refused as expired. A failed proof is voided: its lease is reopened
     /// (released), a pair member's pair is voided and reissued, and no payout record is kept.
     pub fn finish_proof(&mut self, now: Ms, p: PendingProof, ok: bool) -> WorkResult {
+        self.finish_proof_timed(now, p, ok, None, None)
+    }
+
+    /// [`Self::finish_proof`] with the verify pool's wait for a worker and check time, for the
+    /// timing lines.
+    pub fn finish_proof_timed(&mut self, now: Ms, p: PendingProof, ok: bool, worker_wait_ms: Option<Ms>, check_ms: Option<Ms>) -> WorkResult {
         let (li, stmt, kind, desig) = match self.proof_precheck(p.tid, p.mid) {
             Ok(x) => x,
             Err(r) => return r,
         };
+        self.note_proof(now, p.tid, li, p.kind, p.depth, ok, worker_wait_ms, check_ms);
         if stmt != p.statement || kind != p.kind {
             return WorkResult::Refused(WorkRefusal::Expired);
         }
@@ -2412,9 +2489,27 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             .into_iter()
             .map(|v| {
                 let (tid, mid) = (v.job.tid, v.job.mid);
-                (tid, mid, self.finish_proof(now, v.job, v.ok))
+                let (w, c) = (v.waited.as_millis() as Ms, v.took.as_millis() as Ms);
+                (tid, mid, self.finish_proof_timed(now, v.job, v.ok, Some(w), Some(c)))
             })
             .collect()
+    }
+
+    /// The timing line of one proof's verdict (see [`crate::timing`]).
+    #[allow(clippy::too_many_arguments)]
+    fn note_proof(&mut self, now: Ms, tid: TaskId, li: usize, kind: TaskKind, depth: u8, ok: bool, worker_wait_ms: Option<Ms>, check_ms: Option<Ms>) {
+        let Some(t) = self.tasks.get(&tid) else { return };
+        let cap = self.nodes.get(&t.node).is_some_and(|n| n.is_cap());
+        // A proof verified inline (`submit_proof`) is received and checked at once.
+        let lease = t.leases.get(li);
+        let received = |l: &crate::node::Lease| if l.received { l.received_ms } else { now };
+        let timing = crate::timing::ProofTiming {
+            prove_ms: lease.map(|l| received(l).saturating_sub(l.issued_ms)),
+            to_checked_ms: lease.map(|l| now.saturating_sub(received(l))),
+            worker_wait_ms,
+            check_ms,
+        };
+        self.timing.proof(kind, depth, cap, ok, timing);
     }
 
     fn proof_precheck(&mut self, tid: TaskId, mid: MinerId) -> Result<(usize, B32, TaskKind, Option<u32>), WorkResult> {

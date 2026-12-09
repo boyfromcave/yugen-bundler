@@ -113,3 +113,37 @@ the sidecar says so and delivers on the step loop, with the root check taken bac
 `--predict-a-ms`, `--predict-b-internal-ms`, `--predict-b-top-ms` the cards' measured times (the cut
 lead is computed from them), `--cap-flight-max 4` (the default; 1 with `--no-deadline-cut`).
 `--no-deadline-cut` and `--inline-deliver` restore the previous planner and delivery.
+
+## A margin over the block interval (run 8, 2026-12-09)
+
+Run 8 set `--deliver-margin-ms 100000` over a 75 s interval. The cut lead (`cut_lead`, which adds the
+margin) then exceeded the interval, so the cut for the next deadline was due the moment each block
+arrived (`deadline_cut_due`: `now + lead >= d` held at once). It took whatever was proven then (1 or 2
+transfers in the simulation, 24 and 44 on the testnet) and the rest waited for the next block's
+arrival: every burst split across two blocks. The planner now aims at the first deadline a cut can
+reach (`next_deadline`: one whose cut time is not before the last block) and cuts there; with a lead
+under one interval nothing changes. A lone transfer is not held: its root needs the margin anyway,
+so it reaches the same block as before.
+
+Simulated (`tests/burst.rs`, 4 cards, check 30 ms, root check 0.2 s):
+
+| Case | Before | After |
+|---|---|---|
+| 100 over 5 s, margin 100 s, `submitbundle` 100 s | [2], then nothing in 3 blocks | [100] (third block) |
+| 104 at 1/s, margin 100 s, `submitbundle` 100 s | [1], -, -, [70], [33] | -, [33], -, [70], [1] |
+| 100 over 5 s, margin 5 s, `submitbundle` 0.5 s, 1-2 s proofs | [100] | [100] |
+| 100 at 1/s, margin 5 s, 1 s / 2 s proofs | [59],[41] / [53],[47] | same |
+| 20/s for 225 s, margin 5 s, 2 s proofs, 80 cards | | [874],[1400],[1500],[726] |
+
+With a 100 s `submitbundle` on one courier, roots queue behind each other; that, not the planner, is
+the rest of run 8's spread. Deploy with the node fix and `--deliver-margin-ms 5000`.
+
+## Timing lines
+
+Always on, prefixed `timing`: `proof` (kind/depth, cap, grant to received, received to checked, wait
+for a worker, check, verdict), `block=H proofs` (per kind summary: n, rejected, p50/max of each stage),
+`cut` (trigger, deadline_in_ms, lead, frontier nodes, cap children, proving, levels, predicted
+critical path and root time), `deliver` (root prefix, transfers, root check ms, submitbundle ms,
+result), `absorb` (one line a pass: txs, chunks, fetch total and max chunk). At 1,500 transfers a
+block: at most 64 proof lines plus cap-tree and rejected proofs, about 6 summary lines, 1-3 cuts,
+up to 4 deliveries and up to 75 absorb passes: roughly 150-200 lines a block.

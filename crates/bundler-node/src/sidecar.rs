@@ -10,6 +10,7 @@ use bundler_core::{Candidate, DepositCheck, ProofVerifier, Source, B32};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -46,6 +47,8 @@ pub struct Step {
     pub delivered: Vec<(B32, Result<crate::node::BundleReply, String>)>,
     /// Deposits dropped because an input coin was spent elsewhere, by `nf_1`.
     pub dropped_deposits: Vec<B32>,
+    /// Stage timing lines of this step (the core's and the sidecar's; see `bundler_core::timing`).
+    pub log: Vec<String>,
 }
 
 /// The final check on a root before it leaves (System B `b2verify root`, decision C-31).
@@ -78,7 +81,34 @@ pub struct Sidecar<N, V> {
 struct Parcel(Candidate);
 
 /// What the courier did with a root: the root check failed (`None`), or the node's answer.
-struct Receipt(B32, Option<Result<crate::node::BundleReply, RpcError>>);
+struct Receipt(B32, Option<Result<crate::node::BundleReply, RpcError>>, Timed);
+
+/// One delivery's stages: transfers, the root check's and `submitbundle`'s wall time.
+#[derive(Clone, Copy, Default)]
+struct Timed {
+    transfers: u32,
+    check_ms: u128,
+    submit_ms: Option<u128>,
+}
+
+fn short(root: &B32) -> String {
+    root[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The root check, then `submitbundle` (unless the check failed), timed.
+fn check_and_submit(check: Option<&RootCheck>, submit: impl FnOnce(Candidate) -> Result<crate::node::BundleReply, RpcError>, c: Candidate) -> (Option<Result<crate::node::BundleReply, RpcError>>, Timed) {
+    let mut t = Timed { transfers: c.transfers, ..Timed::default() };
+    let at = Instant::now();
+    let pass = check.is_none_or(|f| f(&c));
+    t.check_ms = at.elapsed().as_millis();
+    if !pass {
+        return (None, t);
+    }
+    let at = Instant::now();
+    let r = submit(c);
+    t.submit_ms = Some(at.elapsed().as_millis());
+    (Some(r), t)
+}
 
 struct Courier {
     out: Sender<Parcel>,
@@ -133,8 +163,8 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
             .spawn(move || {
                 for Parcel(c) in rx {
                     let root = c.root;
-                    let r = if check.as_ref().is_some_and(|f| !f(&c)) { None } else { Some(submitter.submit_bundle(&candidate_to_wire(c))) };
-                    if tx.send(Receipt(root, r)).is_err() {
+                    let (r, t) = check_and_submit(check.as_ref().map(|a| &**a), |c| submitter.submit_bundle(&candidate_to_wire(c)), c);
+                    if tx.send(Receipt(root, r, t)).is_err() {
                         return;
                     }
                 }
@@ -163,6 +193,7 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         self.api.tick();
         self.api.pump();
         self.deliver(&mut st)?;
+        st.log.extend(self.api.with(|core, _| core.drain_log()));
         Ok(st)
     }
 
@@ -209,24 +240,46 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         // as before (the transaction stays unseen and is fetched again next step).
         // In chunks, so a large backlog is never held in memory at once (a leaf is about 1.4 MB).
         let new: Vec<String> = pool.into_iter().filter(|t| !self.seen.contains(t)).collect();
-        let fetched = new.chunks(crate::node::RAW_TX_AT_ONCE * 4).flat_map(|c| c.iter().cloned().zip(self.node.raw_txs(c)));
-        for (txid, raw) in fetched {
-            let Some(raw) = raw? else { continue };
-            self.seen.insert(txid.clone());
-            match tx::parse(&raw) {
-                Err(TxError::NotYugen) => {}
-                Err(_) => st.absorbed.push((txid, None)),
-                Ok(leaf) => {
-                    // The node verified both wallet proofs before admitting the transaction
-                    // (N-VERIFY). `yugen-bundlerd`'s core does not verify them again: its wallet
-                    // verifier is `NodeVerifiedWallet` (a non-empty proof passes); only the
-                    // record checks (shape, fee, conflict, statement) run here.
-                    let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
-                    st.absorbed.push((txid, Some(r.outcome)));
+        // Timing: one line a pass (not a chunk: 1,500 transfers would be about 190 chunks a block).
+        let (mut chunks, mut fetch_ms, mut fetch_max, mut yugen) = (0u32, 0u128, 0u128, 0u32);
+        let timed = Instant::now();
+        let mut result = Ok(());
+        'pass: for c in new.chunks(crate::node::RAW_TX_AT_ONCE * 4) {
+            let at = Instant::now();
+            let r = self.node.raw_txs(c);
+            let ms = at.elapsed().as_millis();
+            chunks += 1;
+            fetch_ms += ms;
+            fetch_max = fetch_max.max(ms);
+            for (txid, raw) in c.iter().cloned().zip(r) {
+                let raw = match raw {
+                    Ok(r) => r,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'pass;
+                    }
+                };
+                let Some(raw) = raw else { continue };
+                self.seen.insert(txid.clone());
+                match tx::parse(&raw) {
+                    Err(TxError::NotYugen) => {}
+                    Err(_) => st.absorbed.push((txid, None)),
+                    Ok(leaf) => {
+                        // The node verified both wallet proofs before admitting the transaction
+                        // (N-VERIFY). `yugen-bundlerd`'s core does not verify them again: its wallet
+                        // verifier is `NodeVerifiedWallet` (a non-empty proof passes); only the
+                        // record checks (shape, fee, conflict, statement) run here.
+                        let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
+                        st.absorbed.push((txid, Some(r.outcome)));
+                        yugen += 1;
+                    }
                 }
             }
         }
-        Ok(())
+        if chunks > 0 {
+            st.log.push(format!("timing absorb txs={} chunks={chunks} yugen={yugen} fetch_ms_total={fetch_ms} fetch_ms_max_chunk={fetch_max} pass_ms={}", new.len(), timed.elapsed().as_millis()));
+        }
+        result
     }
 
     /// Drops every held deposit one of whose input coins is spent (on chain or in the node's mempool):
@@ -251,8 +304,15 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
     }
 
     /// Applies the outcome of one root's delivery: the root check failed (`None`) or the node answered.
-    fn settle(&mut self, root: B32, r: Option<Result<crate::node::BundleReply, RpcError>>, st: &mut Step) {
+    fn settle(&mut self, root: B32, r: Option<Result<crate::node::BundleReply, RpcError>>, t: Timed, st: &mut Step) {
         let tip = self.tip().unwrap_or(0);
+        let result = match &r {
+            None => "root-check-failed".to_string(),
+            Some(Ok(x)) if x.accepted => "accepted".into(),
+            Some(Ok(x)) => format!("refused:{}", x.reason.as_deref().unwrap_or("-").split_whitespace().next().unwrap_or("-")),
+            Some(Err(_)) => "transport-error".into(),
+        };
+        st.log.push(format!("timing deliver root={} transfers={} root_check_ms={} submitbundle_ms={} result={result}", short(&root), t.transfers, t.check_ms, t.submit_ms.map_or("-".into(), |x| x.to_string())));
         let Some(r) = r else {
             // Marked so it is not retried; its transfers stay in the core for another tree.
             self.delivered.insert(root, tip);
@@ -320,11 +380,11 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         }
         // Answers the courier has brought back since the last step.
         let receipts: Vec<Receipt> = self.courier.as_ref().map(|c| c.back.try_iter().collect()).unwrap_or_default();
-        for Receipt(root, r) in receipts {
+        for Receipt(root, r, t) in receipts {
             if let Some(c) = self.courier.as_mut() {
                 c.busy.remove(&root);
             }
-            self.settle(root, r, st);
+            self.settle(root, r, t, st);
         }
         let fresh: Vec<Candidate> = self.api.candidates(self.cfg.per_block_max * 4).into_iter().filter(|c| !self.delivered.contains_key(&c.root) && c.transfers >= self.cfg.min_transfers && !self.courier.as_ref().is_some_and(|k| k.busy.contains(&c.root))).take(room).collect();
         for c in fresh {
@@ -348,22 +408,16 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
                                 Err(_) => return Ok(()),
                             }
                         }
-                        if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
-                            self.settle(root, None, st);
-                        } else {
-                            let r = self.node.submit_bundle(&candidate_to_wire(c));
-                            self.settle(root, Some(r), st);
-                        }
+                        let node = &self.node;
+                        let (r, t) = check_and_submit(self.root_check.as_ref(), |c| node.submit_bundle(&candidate_to_wire(c)), c);
+                        self.settle(root, r, t, st);
                         continue;
                     }
                 }
             }
-            if self.root_check.as_ref().is_some_and(|f| !f(&c)) {
-                self.settle(root, None, st);
-                continue;
-            }
-            let r = self.node.submit_bundle(&candidate_to_wire(c));
-            self.settle(root, Some(r), st);
+            let node = &self.node;
+            let (r, t) = check_and_submit(self.root_check.as_ref(), |c| node.submit_bundle(&candidate_to_wire(c)), c);
+            self.settle(root, r, t, st);
         }
         // Forget roots far behind the tip.
         self.delivered.retain(|_, h| *h + self.cfg.seed_blocks >= tip);

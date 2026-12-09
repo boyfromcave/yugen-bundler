@@ -28,12 +28,14 @@ pub struct Verdict {
     pub ok: bool,
     /// Wall time of the verifier call alone.
     pub took: Duration,
+    /// Wall time from queueing to a worker taking the job.
+    pub waited: Duration,
 }
 
 /// The queue side: the sender and the next sequence number, under one lock so numbers follow the
 /// queue's order and a job handed back (queue full) takes none.
 struct Queue {
-    tx: Option<SyncSender<(u64, PendingProof)>>,
+    tx: Option<SyncSender<(u64, Instant, PendingProof)>>,
     next: u64,
 }
 
@@ -84,7 +86,7 @@ pub struct VerifyPool {
 impl VerifyPool {
     /// `threads` workers (at least one), at most `capacity` jobs waiting beside those in work.
     pub fn new(v: Arc<dyn ProofVerifier + Send + Sync>, threads: usize, capacity: usize) -> Self {
-        let (tx, jobs) = mpsc::sync_channel::<(u64, PendingProof)>(capacity);
+        let (tx, jobs) = mpsc::sync_channel::<(u64, Instant, PendingProof)>(capacity);
         let (out, rx) = mpsc::channel();
         let jobs = Arc::new(Mutex::new(jobs));
         let workers = (0..threads.max(1))
@@ -93,14 +95,15 @@ impl VerifyPool {
                 std::thread::Builder::new()
                     .name(format!("verify-{i}"))
                     .spawn(move || loop {
-                        let (seq, job) = match jobs.lock().map(|r| r.recv()) {
+                        let (seq, queued, job) = match jobs.lock().map(|r| r.recv()) {
                             Ok(Ok(job)) => job,
                             _ => return,
                         };
                         let t = Instant::now();
+                        let waited = t.saturating_duration_since(queued);
                         // A verifier that panics refuses the proof; the worker lives on.
                         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.verify_task_at(job.kind, job.auth_mode, job.depth, &job.statement, &job.proof))).unwrap_or(false);
-                        if out.send((seq, Verdict { job, ok, took: t.elapsed() })).is_err() {
+                        if out.send((seq, Verdict { job, ok, took: t.elapsed(), waited })).is_err() {
                             return;
                         }
                     })
@@ -122,12 +125,12 @@ impl VerifyPool {
         let tid = job.tid;
         // Registered before the send, so a verdict that finishes at once finds its number.
         self.out.lock().unwrap().open.entry(tid).or_default().insert(seq);
-        match q.tx.as_ref().expect("pool open").try_send((seq, job)) {
+        match q.tx.as_ref().expect("pool open").try_send((seq, Instant::now(), job)) {
             Ok(()) => {
                 q.next += 1;
                 Ok(())
             }
-            Err(TrySendError::Full((_, j))) | Err(TrySendError::Disconnected((_, j))) => {
+            Err(TrySendError::Full((_, _, j))) | Err(TrySendError::Disconnected((_, _, j))) => {
                 let mut o = self.out.lock().unwrap();
                 if let Some(s) = o.open.get_mut(&tid) {
                     s.remove(&seq);

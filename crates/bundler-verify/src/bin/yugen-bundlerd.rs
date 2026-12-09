@@ -216,6 +216,9 @@ fn main() {
                     last = plan;
                     last_v = vn;
                 }
+                for l in &st.log {
+                    eprintln!("{l}");
+                }
                 for (r, res) in &st.delivered {
                     eprintln!("bundle {} -> {:?}", r.iter().map(|b| format!("{b:02x}")).collect::<String>(), res);
                 }
