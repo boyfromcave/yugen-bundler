@@ -101,7 +101,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
         let mut got = false;
         for v in pool.drain() {
             let key = (v.job.tid, v.job.mid);
-            let r = g.b.finish_proof(now, v.job, v.ok);
+            let (w, c) = (v.waited.as_millis() as Ms, v.took.as_millis() as Ms);
+            let r = g.b.finish_proof_timed(now, v.job, v.ok, Some(w), Some(c));
             g.verdicts.insert(key, r);
             got = true;
         }

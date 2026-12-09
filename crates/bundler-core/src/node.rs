@@ -175,6 +175,8 @@ pub struct Lease {
     /// Its proof arrived and waits for its verdict (`Bundler::admit_proof`): the lease no longer
     /// runs out, since the proof time it bounds is over. The verdict releases or voids it.
     pub received: bool,
+    /// When its proof arrived (`received`), for the timing lines.
+    pub received_ms: Ms,
 }
 
 #[derive(Clone, Debug)]

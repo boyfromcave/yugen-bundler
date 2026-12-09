@@ -22,6 +22,7 @@ pub mod mempool;
 pub mod node;
 pub mod statement;
 pub mod testkit;
+pub mod timing;
 pub mod types;
 pub mod verify;
 pub mod vpool;
