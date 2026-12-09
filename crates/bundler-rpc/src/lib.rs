@@ -39,6 +39,17 @@ pub const BATCH_INFLIGHT: usize = 4;
 
 pub const BATCH_BODY_MAX: usize = 32 << 20;
 
+/// The binary upload route's body cap (docs/arrival-path.md §5): one leaf or deposit transaction
+/// as raw bytes. Both wallet proofs at their consensus maxima (719,116 + 817,736 bytes) plus the
+/// record, envelope and a deposit's inputs fit in 1.75 MiB.
+pub const BINARY_BODY_MAX: usize = 1_835_008;
+
+/// The binary upload paths: `POST /v1/transfer/leaf` and `POST /v1/transfer/deposit`.
+pub const BINARY_PATH: &str = "/v1/transfer/";
+
+/// The header carrying the SHA-256 of a binary body (64 hex digits, either case).
+pub const SHA256_HEADER: &str = "X-Yugen-Sha256";
+
 /// A per-client token bucket: `burst` tokens, refilled at `per_sec`. Every request costs one token
 /// before its body is read; `submittransfer` costs `submit_cost` in all.
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +108,10 @@ pub struct Config {
     pub batch_body_max: usize,
     /// `submittransfers` calls in progress at once at most; more answer 503 `busy`.
     pub batch_inflight: usize,
+    /// Serve the binary upload route (docs/arrival-path.md §5) beside JSON-RPC; off by default.
+    pub binary_upload: bool,
+    /// The binary route's body cap.
+    pub binary_body_max: usize,
 }
 
 impl Config {
@@ -118,6 +133,8 @@ impl Config {
             batch_max: 0,
             batch_body_max: 0,
             batch_inflight: 0,
+            binary_upload: false,
+            binary_body_max: BINARY_BODY_MAX,
         }
     }
 }
@@ -424,6 +441,8 @@ impl Default for Config {
             batch_max: BATCH_MAX,
             batch_body_max: BATCH_BODY_MAX,
             batch_inflight: BATCH_INFLIGHT,
+            binary_upload: false,
+            binary_body_max: BINARY_BODY_MAX,
         }
     }
 }
@@ -456,6 +475,8 @@ impl Drop for Handle {
 /// One HTTP request, from `tiny_http` or from this crate's own server.
 trait HttpReq {
     fn is_post(&self) -> bool;
+    /// The request target's path (no query).
+    fn path(&self) -> String;
     fn header(&self, name: &str) -> Option<String>;
     fn remote(&self) -> Option<IpAddr>;
     fn body_len(&self) -> Option<usize>;
@@ -470,6 +491,9 @@ trait HttpReq {
 impl HttpReq for tiny_http::Request {
     fn is_post(&self) -> bool {
         *self.method() == tiny_http::Method::Post
+    }
+    fn path(&self) -> String {
+        self.url().split('?').next().unwrap_or("").to_string()
     }
     fn header(&self, name: &str) -> Option<String> {
         self.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().to_string())
@@ -520,6 +544,7 @@ pub fn serve(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Resu
 /// A request on this crate's own server: headers parsed, the body behind `Content-Length`.
 struct OwnReq {
     post: bool,
+    path: String,
     headers: Vec<(String, String)>,
     peer: Option<IpAddr>,
     len: Option<usize>,
@@ -549,6 +574,9 @@ impl Read for Deadline {
 impl HttpReq for OwnReq {
     fn is_post(&self) -> bool {
         self.post
+    }
+    fn path(&self) -> String {
+        self.path.clone()
     }
     fn header(&self, name: &str) -> Option<String> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
@@ -594,7 +622,7 @@ const HEAD_MAX: u64 = 16 * 1024;
 
 /// Reads the request head off `stream`; None on a timeout, a closed or malformed head.
 /// A parsed request head: POST or not, the headers, the reader positioned at the body.
-type Head = (bool, Vec<(String, String)>, std::io::BufReader<Deadline>);
+type Head = (bool, String, Vec<(String, String)>, std::io::BufReader<Deadline>);
 
 /// Reads the request head before `end`.
 fn read_head(stream: &std::net::TcpStream, end: std::rc::Rc<std::cell::Cell<Instant>>) -> Option<Head> {
@@ -607,6 +635,7 @@ fn read_head(stream: &std::net::TcpStream, end: std::rc::Rc<std::cell::Cell<Inst
     if !line.ends_with('\n') {
         return None;
     }
+    let path = line.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("").to_string();
     let mut headers = Vec::new();
     loop {
         line.clear();
@@ -620,7 +649,7 @@ fn read_head(stream: &std::net::TcpStream, end: std::rc::Rc<std::cell::Cell<Inst
         let (k, v) = l.split_once(':')?;
         headers.push((k.trim().to_string(), v.trim().to_string()));
     }
-    Some((post, headers, r))
+    Some((post, path, headers, r))
 }
 
 /// This crate's own server: socket read and write timeouts, one request a connection.
@@ -665,14 +694,14 @@ fn serve_own(bind: &str, api: Arc<dyn BundlerApi>, cfg: Config) -> std::io::Resu
                 // deadline (or the read timeout again) from there.
                 let rt = cfg.read_timeout.unwrap_or(Duration::from_secs(10));
                 let end = std::rc::Rc::new(std::cell::Cell::new(Instant::now() + rt));
-                if let Some((post, headers, r)) = read_head(&stream, end.clone()) {
+                if let Some((post, path, headers, r)) = read_head(&stream, end.clone()) {
                     end.set(Instant::now() + cfg.body_deadline.unwrap_or(rt).max(rt));
                     let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Length")).and_then(|(_, v)| v.parse::<usize>().ok());
                     match (len, stream.try_clone()) {
                         (None, Ok(mut out)) if post => write_reply(&mut out, 411, "\"Content-Length required\""),
                         (_, Ok(out)) => {
                             let body = r.take(len.unwrap_or(0) as u64);
-                            handle(OwnReq { post, headers, peer, len, body, out, counted: pre.is_some() }, &*api, &cfg, &guards);
+                            handle(OwnReq { post, path, headers, peer, len, body, out, counted: pre.is_some() }, &*api, &cfg, &guards);
                         }
                         _ => {}
                     }
@@ -735,6 +764,9 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
             return req.respond(401, envelope(true, Value::Null, Err(ApiError::new(codes::INVALID_REQUEST, "unauthorized"))));
         }
     }
+    if cfg.binary_upload && req.path().starts_with(BINARY_PATH) {
+        return binary_upload(req, api, cfg, guards, client);
+    }
     // A credentialed listener reads up to the batch cap; a body over `body_max` must then be a
     // `submittransfers` call (checked once the method is known).
     let read_max = if batch_served(cfg) { cfg.body_max.max(cfg.batch_body_max) } else { cfg.body_max };
@@ -786,47 +818,15 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
         batch_slot = Some(BatchCall(&guards.batches));
     }
     drop(body);
-    let mut submit_slot = None;
-    let mut reserved = None;
-    if method == "submittransfer" {
-        if let (Some(r), Some(ip)) = (&cfg.rate, client) {
-            if !guards.take(ip, r, (r.submit_cost - 1.0).max(0.0)) {
-                return req.respond(429, envelope(v2, id, Err(limited("rate-limited"))));
-            }
+    let result = if method == "submittransfer" {
+        // The client key travels with the call (admit-first penalties are per client, docs/admit-first.md).
+        match guarded_submit(api, cfg, guards, client, || bundler_proto::with_client(client, || dispatch(api, cfg, method, params))) {
+            Ok(r) => r,
+            Err(e) => return req.respond(429, envelope(v2, id, Err(e))),
         }
-        if let (true, Some(ip)) = (cfg.per_client_inflight > 0, client) {
-            // One submission of a client at a time: it holds at most one node-check slot.
-            match guards.enter(ip, 0, true) {
-                Some(a) => submit_slot = Some(a),
-                None => return req.respond(429, envelope(v2, id, Err(limited("a submission is already in flight")))),
-            }
-        }
-        if let (n @ 1.., Some(ip)) = (cfg.pending_per_client, client) {
-            match guards.reserve(ip, api, n) {
-                Some(slot) => reserved = Some(slot),
-                None => return req.respond(429, envelope(v2, id, Err(limited("too many pending transfers")))),
-            }
-        }
-    }
-    // The client key travels with the call (admit-first penalties are per client, docs/admit-first.md).
-    let result = bundler_proto::with_client(client, || dispatch(api, cfg, method, params));
-    if method == "submittransfer" {
-        if let (Ok(r), Some(ip)) = (&result, client) {
-            // A new admission fills the reserved slot; a duplicate or a refusal releases it.
-            if r["accepted"] == true && r["reason"].is_null() {
-                if let (Some(nf1), Some(slot)) = (r["nf1"].as_str().and_then(Hash32::parse), reserved.take()) {
-                    slot.fill(nf1);
-                }
-            } else if r["accepted"] == false && r["reason"] != "busy" {
-                // A refused submission costs its client again: refusals are the expensive kind.
-                if let Some(rl) = &cfg.rate {
-                    guards.charge(ip, rl, rl.submit_cost);
-                }
-            }
-        }
-    }
-    drop(reserved);
-    drop(submit_slot);
+    } else {
+        bundler_proto::with_client(client, || dispatch(api, cfg, method, params))
+    };
     drop(batch_slot);
     let status = match &result {
         Err(e) if !v2 && e.code == codes::METHOD_NOT_FOUND => 404,
@@ -834,6 +834,117 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
         _ => 200,
     };
     req.respond(status, envelope(v2, id, result));
+}
+
+/// The per-client limits of a submission (both routes): the submit cost of the rate bucket, one
+/// submission in flight per client and network, the pending cap; then `run`, then the slot filled
+/// on an admission or a refusal charged. `Err`: refused by a limit (HTTP 429), `run` not called.
+fn guarded_submit(api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>, run: impl FnOnce() -> Result<Value, ApiError>) -> Result<Result<Value, ApiError>, ApiError> {
+    let mut submit_slot = None;
+    let mut reserved = None;
+    if let (Some(r), Some(ip)) = (&cfg.rate, client) {
+        if !guards.take(ip, r, (r.submit_cost - 1.0).max(0.0)) {
+            return Err(limited("rate-limited"));
+        }
+    }
+    if let (true, Some(ip)) = (cfg.per_client_inflight > 0, client) {
+        // One submission of a client at a time: it holds at most one node-check slot.
+        match guards.enter(ip, 0, true) {
+            Some(a) => submit_slot = Some(a),
+            None => return Err(limited("a submission is already in flight")),
+        }
+    }
+    if let (n @ 1.., Some(ip)) = (cfg.pending_per_client, client) {
+        match guards.reserve(ip, api, n) {
+            Some(slot) => reserved = Some(slot),
+            None => return Err(limited("too many pending transfers")),
+        }
+    }
+    let result = run();
+    if let (Ok(r), Some(ip)) = (&result, client) {
+        // A new admission fills the reserved slot; a duplicate or a refusal releases it.
+        if r["accepted"] == true && r["reason"].is_null() {
+            if let (Some(nf1), Some(slot)) = (r["nf1"].as_str().and_then(Hash32::parse), reserved.take()) {
+                slot.fill(nf1);
+            }
+        } else if r["accepted"] == false && r["reason"] != "busy" {
+            // A refused submission costs its client again: refusals are the expensive kind.
+            if let Some(rl) = &cfg.rate {
+                guards.charge(ip, rl, rl.submit_cost);
+            }
+        }
+    }
+    drop(reserved);
+    drop(submit_slot);
+    Ok(result)
+}
+
+/// Reads a body of exactly `len` bytes (`Content-Length`), within the body deadline.
+fn read_exact_body<R: HttpReq>(req: &mut R, cfg: &Config, len: usize) -> Result<Vec<u8>, (u16, ApiError)> {
+    let mut body = Vec::with_capacity(len);
+    let started = Instant::now();
+    let mut reader = req.reader().take(len as u64);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if cfg.body_deadline.is_some_and(|d| started.elapsed() > d) {
+            return Err((408, ApiError::new(codes::PARSE, "body too slow")));
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err((400, ApiError::new(codes::PARSE, "read error"))),
+        }
+    }
+    if body.len() != len {
+        return Err((400, ApiError::new(codes::PARSE, "body shorter than Content-Length")));
+    }
+    Ok(body)
+}
+
+/// A 64-hex-digit SHA-256 header value.
+fn parse_sha256(v: &str) -> Option<[u8; 32]> {
+    Hash32::parse(&v.to_ascii_lowercase()).map(|h| h.0)
+}
+
+/// The binary upload route (docs/arrival-path.md §5): `POST /v1/transfer/{leaf|deposit}`, the
+/// transaction's raw bytes as the body, `Content-Length` and `X-Yugen-Sha256` required. Checked and
+/// answered as `submittransfer` with the same transaction would be, under the same limits; the
+/// reply is the same JSON-RPC 2.0 envelope with `id` null.
+fn binary_upload<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>) {
+    let fail = |req: R, status: u16, e: ApiError| req.respond(status, envelope(true, Value::Null, Err(e)));
+    let route = match req.path().trim_start_matches(BINARY_PATH) {
+        "leaf" => "leaf",
+        "deposit" => "deposit",
+        _ => return fail(req, 404, ApiError::new(codes::METHOD_NOT_FOUND, "no such route")),
+    };
+    // Everything is decided before the body is read: its length and its digest are declared.
+    let Some(len) = req.body_len() else { return fail(req, 411, ApiError::new(codes::INVALID_REQUEST, "Content-Length required")) };
+    if len == 0 || len > cfg.binary_body_max {
+        return fail(req, 413, ApiError::new(codes::TOO_LARGE, "body too large"));
+    }
+    let Some(want) = req.header(SHA256_HEADER).and_then(|v| parse_sha256(&v)) else {
+        return fail(req, 400, ApiError::new(codes::INVALID_REQUEST, "X-Yugen-Sha256 required"));
+    };
+    let body = match read_exact_body(&mut req, cfg, len) {
+        Ok(b) => b,
+        Err((st, e)) => return fail(req, st, e),
+    };
+    if sha256_of(&body) != want {
+        return fail(req, 400, ApiError::new(codes::INVALID_PARAMS, "body does not match X-Yugen-Sha256"));
+    }
+    let tx = bundler_proto::Bytes(body);
+    let st = if route == "leaf" { SubmitTransfer::Leaf { tx } } else { SubmitTransfer::Deposit { tx } };
+    let r = guarded_submit(api, cfg, guards, client, || bundler_proto::with_client(client, || check_transfer(&st).and_then(|_| api.submit_transfer(st)).and_then(to_value)));
+    match r {
+        Ok(result) => req.respond(200, envelope(true, Value::Null, result)),
+        Err(e) => fail(req, 429, e),
+    }
+}
+
+fn sha256_of(b: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).into()
 }
 
 fn bad(m: impl Into<String>) -> ApiError {
