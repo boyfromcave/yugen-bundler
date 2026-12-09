@@ -243,47 +243,43 @@ impl<N: NodeRpc, V: ProofVerifier + DepositCheck + Send + 'static> Sidecar<N, V>
         // Timing: one line a pass (not a chunk: 1,500 transfers would be about 190 chunks a block).
         let (mut chunks, mut fetch_ms, mut fetch_max, mut yugen) = (0u32, 0u128, 0u128, 0u32);
         let timed = Instant::now();
-        let fetched = new.chunks(crate::node::RAW_TX_AT_ONCE * 4).flat_map(|c| {
+        let mut result = Ok(());
+        'pass: for c in new.chunks(crate::node::RAW_TX_AT_ONCE * 4) {
             let at = Instant::now();
             let r = self.node.raw_txs(c);
             let ms = at.elapsed().as_millis();
             chunks += 1;
             fetch_ms += ms;
             fetch_max = fetch_max.max(ms);
-            c.iter().cloned().zip(r)
-        });
-        let fetched: Vec<_> = fetched.collect();
-        let done = |st: &mut Step, yugen: u32| {
-            if chunks > 0 {
-                st.log.push(format!("timing absorb txs={} chunks={chunks} yugen={yugen} fetch_ms_total={fetch_ms} fetch_ms_max_chunk={fetch_max} pass_ms={}", new.len(), timed.elapsed().as_millis()));
-            }
-        };
-        for (txid, raw) in fetched {
-            let raw = match raw {
-                Ok(r) => r,
-                Err(e) => {
-                    done(st, yugen);
-                    return Err(e);
-                }
-            };
-            let Some(raw) = raw else { continue };
-            self.seen.insert(txid.clone());
-            match tx::parse(&raw) {
-                Err(TxError::NotYugen) => {}
-                Err(_) => st.absorbed.push((txid, None)),
-                Ok(leaf) => {
-                    // The node verified both wallet proofs before admitting the transaction
-                    // (N-VERIFY). `yugen-bundlerd`'s core does not verify them again: its wallet
-                    // verifier is `NodeVerifiedWallet` (a non-empty proof passes); only the
-                    // record checks (shape, fee, conflict, statement) run here.
-                    let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
-                    st.absorbed.push((txid, Some(r.outcome)));
-                    yugen += 1;
+            for (txid, raw) in c.iter().cloned().zip(r) {
+                let raw = match raw {
+                    Ok(r) => r,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'pass;
+                    }
+                };
+                let Some(raw) = raw else { continue };
+                self.seen.insert(txid.clone());
+                match tx::parse(&raw) {
+                    Err(TxError::NotYugen) => {}
+                    Err(_) => st.absorbed.push((txid, None)),
+                    Ok(leaf) => {
+                        // The node verified both wallet proofs before admitting the transaction
+                        // (N-VERIFY). `yugen-bundlerd`'s core does not verify them again: its wallet
+                        // verifier is `NodeVerifiedWallet` (a non-empty proof passes); only the
+                        // record checks (shape, fee, conflict, statement) run here.
+                        let r = self.api.with(|core, now| core.submit_transfer(now, leaf.submission, FROM_NODE));
+                        st.absorbed.push((txid, Some(r.outcome)));
+                        yugen += 1;
+                    }
                 }
             }
         }
-        done(st, yugen);
-        Ok(())
+        if chunks > 0 {
+            st.log.push(format!("timing absorb txs={} chunks={chunks} yugen={yugen} fetch_ms_total={fetch_ms} fetch_ms_max_chunk={fetch_max} pass_ms={}", new.len(), timed.elapsed().as_millis()));
+        }
+        result
     }
 
     /// Drops every held deposit one of whose input coins is spent (on chain or in the node's mempool):

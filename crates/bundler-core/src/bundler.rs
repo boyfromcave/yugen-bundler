@@ -1605,7 +1605,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                     crit + self.cfg.deliver_margin_ms
                 )
             }
-            None => format!("timing cut trigger={why} deadline_in_ms={aim} frontier_nodes={covered} cap=none offered_as_is={}", self.cut_left.len().max(covered)),
+            None => format!("timing cut trigger={why} deadline_in_ms={aim} frontier_nodes={covered} cap=none"),
         };
         self.timing.line(line);
     }
@@ -2422,7 +2422,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         };
         let (mode, depth) = { let n = &self.nodes[&self.tasks[&tid].node]; (n.mode, n.depth) };
         let ok = proof.len() as u64 <= params::PROOF_BYTES_MAX && self.v.verify_task_at(kind, mode, depth, &stmt, &proof);
-        self.note_proof(now, tid, mid, kind, depth, ok, None, None);
+        self.note_proof(now, tid, li, kind, depth, ok, None, None);
         if !ok {
             return self.proof_invalid(now, tid, mid, desig);
         }
@@ -2459,11 +2459,11 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// [`Self::finish_proof`] with the verify pool's wait for a worker and check time, for the
     /// timing lines.
     pub fn finish_proof_timed(&mut self, now: Ms, p: PendingProof, ok: bool, worker_wait_ms: Option<Ms>, check_ms: Option<Ms>) -> WorkResult {
-        self.note_proof(now, p.tid, p.mid, p.kind, p.depth, ok, worker_wait_ms, check_ms);
         let (li, stmt, kind, desig) = match self.proof_precheck(p.tid, p.mid) {
             Ok(x) => x,
             Err(r) => return r,
         };
+        self.note_proof(now, p.tid, li, p.kind, p.depth, ok, worker_wait_ms, check_ms);
         if stmt != p.statement || kind != p.kind {
             return WorkResult::Refused(WorkRefusal::Expired);
         }
@@ -2497,11 +2497,11 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
 
     /// The timing line of one proof's verdict (see [`crate::timing`]).
     #[allow(clippy::too_many_arguments)]
-    fn note_proof(&mut self, now: Ms, tid: TaskId, mid: MinerId, kind: TaskKind, depth: u8, ok: bool, worker_wait_ms: Option<Ms>, check_ms: Option<Ms>) {
+    fn note_proof(&mut self, now: Ms, tid: TaskId, li: usize, kind: TaskKind, depth: u8, ok: bool, worker_wait_ms: Option<Ms>, check_ms: Option<Ms>) {
         let Some(t) = self.tasks.get(&tid) else { return };
         let cap = self.nodes.get(&t.node).is_some_and(|n| n.is_cap());
         // A proof verified inline (`submit_proof`) is received and checked at once.
-        let lease = t.leases.iter().rev().find(|l| l.miner == mid);
+        let lease = t.leases.get(li);
         let received = |l: &crate::node::Lease| if l.received { l.received_ms } else { now };
         let timing = crate::timing::ProofTiming {
             prove_ms: lease.map(|l| received(l).saturating_sub(l.issued_ms)),

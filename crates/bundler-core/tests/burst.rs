@@ -354,7 +354,7 @@ fn run8_settings_reproduced() {
     // below. The remaining spread is the courier's 100 s a root, which the node fix removes.
     let v = run_staged(run8(100_000), Burst { n: 104, spread_ms: 104_000, proof_ms: 2_000, miners: 4, blocks: 6 }, RUN8_STAGES);
     println!("run 8: 104 at 1/s, margin 100 s, submitbundle 100 s: {v:?}");
-    assert_eq!(total(&v), 104, "{v:?}");
+    assert_eq!(v, vec![vec![], vec![33], vec![], vec![70], vec![1], vec![]]);
 }
 
 #[test]

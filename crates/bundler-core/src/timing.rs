@@ -13,6 +13,11 @@ use std::collections::BTreeMap;
 
 /// Proof lines a block beyond cap nodes and rejections; the rest only enter the block's summary.
 pub const PROOF_LINES_PER_BLOCK: usize = 64;
+/// Cap-node and rejected proof lines a block (a miner sending bad proofs cannot flood the log).
+pub const OTHER_LINES_PER_BLOCK: usize = 128;
+/// Samples kept a kind between blocks, and lines queued while nobody drains them.
+const SAMPLES_MAX: usize = 20_000;
+const LINES_MAX: usize = 10_000;
 
 /// One proof's stages: grant to proof received, received to checked, and (with a verify pool) the
 /// wait for a worker and the check itself.
@@ -60,11 +65,17 @@ pub struct TimingLog {
     lines: Vec<String>,
     by_kind: BTreeMap<String, Series>,
     proof_lines: usize,
+    other_lines: usize,
     expired: u64,
+    dropped: u64,
 }
 
 impl TimingLog {
     pub fn line(&mut self, s: String) {
+        if self.lines.len() >= LINES_MAX {
+            self.dropped += 1;
+            return;
+        }
         self.lines.push(s);
     }
 
@@ -78,15 +89,21 @@ impl TimingLog {
         let s = self.by_kind.entry(label.clone()).or_default();
         s.n += 1;
         s.rejected += !ok as u64;
-        s.prove.extend(t.prove_ms);
-        s.to_checked.extend(t.to_checked_ms);
-        s.wait.extend(t.worker_wait_ms);
-        s.check.extend(t.check_ms);
-        if cap || !ok || self.proof_lines < PROOF_LINES_PER_BLOCK {
-            if !cap && ok {
+        if s.prove.len() < SAMPLES_MAX {
+            s.prove.extend(t.prove_ms);
+            s.to_checked.extend(t.to_checked_ms);
+            s.wait.extend(t.worker_wait_ms);
+            s.check.extend(t.check_ms);
+        }
+        let special = cap || !ok;
+        let room = if special { self.other_lines < OTHER_LINES_PER_BLOCK } else { self.proof_lines < PROOF_LINES_PER_BLOCK };
+        if room {
+            if special {
+                self.other_lines += 1;
+            } else {
                 self.proof_lines += 1;
             }
-            self.lines.push(format!(
+            self.line(format!(
                 "timing proof kind={label}{} prove_ms={} recv_to_checked_ms={} worker_wait_ms={} check_ms={} verdict={}",
                 if cap { " cap" } else { "" },
                 opt(t.prove_ms),
@@ -106,7 +123,7 @@ impl TimingLog {
     pub fn block(&mut self, height: u32) {
         let by = std::mem::take(&mut self.by_kind);
         for (k, mut s) in by {
-            self.lines.push(format!(
+            self.line(format!(
                 "timing block={height} proofs kind={k} n={} rejected={} prove_ms_p50/max={} recv_to_checked_ms={} worker_wait_ms={} check_ms={}",
                 s.n,
                 s.rejected,
@@ -116,10 +133,12 @@ impl TimingLog {
                 p50_max(&mut s.check)
             ));
         }
-        if self.expired > 0 {
-            self.lines.push(format!("timing block={height} leases_expired={}", self.expired));
+        if self.expired > 0 || self.dropped > 0 {
+            let d = std::mem::take(&mut self.dropped);
+            self.line(format!("timing block={height} leases_expired={} lines_dropped_undrained={d}", self.expired));
         }
         self.proof_lines = 0;
+        self.other_lines = 0;
         self.expired = 0;
     }
 }
