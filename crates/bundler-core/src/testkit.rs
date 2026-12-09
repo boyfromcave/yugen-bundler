@@ -136,7 +136,7 @@ impl Rig {
                         if self.flight[i].0 <= self.now {
                             let (_, a) = self.flight.swap_remove(i);
                             let r = self.b.submit_proof(self.now, a.task, a.miner, prove(&a, self.proof_len));
-                            debug_assert!(!matches!(r, WorkResult::Refused(crate::bundler::WorkRefusal::Invalid)));
+                            debug_assert!(!matches!(r, WorkResult::Refused(crate::bundler::WorkRefusal::Invalid)), "{r:?} {a:?}");
                         } else {
                             i += 1;
                         }

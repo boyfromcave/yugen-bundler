@@ -172,6 +172,9 @@ pub struct Lease {
     pub timed_out: bool,
     /// The miner's slot is free again (proof returned, cancelled, or the miner said so).
     pub released: bool,
+    /// Its proof arrived and waits for its verdict (`Bundler::admit_proof`): the lease no longer
+    /// runs out, since the proof time it bounds is over. The verdict releases or voids it.
+    pub received: bool,
 }
 
 #[derive(Clone, Debug)]

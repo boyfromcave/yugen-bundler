@@ -490,3 +490,44 @@ fn refused_for_a_mempool_nullifier_is_rebuilt_and_delivered_after_the_block() {
     assert_eq!(sub.len(), 3, "delivered again after the block");
     assert!(nfs_of(&sub[2]).contains(&ts[1].nf[0]));
 }
+
+/// Delivery off the step loop: while `submitbundle` runs (here 1.5 s), steps return at once and
+/// keep planning; the answer is applied by a later step, and the root's records are then reserved.
+#[test]
+fn courier_delivers_off_the_step_loop() {
+    let cfg = Config { max_bundle_transfers: 4, ..Config::one_shot() };
+    let node = FakeNode::default();
+    node.0.lock().unwrap().blocks = (TIP - 130..=TIP).map(|h| node_block(h, 0, vec![], vec![])).collect();
+    let seeded = wallet_view(&cfg, &node);
+    for i in 0..8u64 {
+        let t = testkit::transfer(900 + i, 1, TIP, true);
+        let s = testkit::submission(&seeded, &t, 80);
+        node.0.lock().unwrap().mempool.push((format!("{i:064x}"), tx::build(&s.transfer, &s.proofs.a, &s.proofs.b, tx::leaf_expiry(&s.transfer, TIP + 1).unwrap())));
+    }
+    node.0.lock().unwrap().on_submit = Some(Box::new(|| std::thread::sleep(std::time::Duration::from_millis(1_500))));
+    let api = Arc::new(CoreApi::with_clock(Bundler::new(cfg, MockVerifier), clock));
+    let mut sc = Sidecar::new(node.clone(), api.clone(), sidecar::Config { per_block_max: 4, seed_blocks: 130, ..Default::default() });
+    sc.start_courier(node.clone());
+    let mut slowest = std::time::Duration::ZERO;
+    let mut answered = Vec::new();
+    for _ in 0..60 {
+        advance(11_000);
+        let t = std::time::Instant::now();
+        let st = sc.step().unwrap();
+        mine_tasks(&api);
+        slowest = slowest.max(t.elapsed());
+        answered.extend(st.delivered);
+        if answered.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(slowest < std::time::Duration::from_millis(1_000), "a step waited for submitbundle: {slowest:?}");
+    assert_eq!(answered.len(), 2, "both bundles answered");
+    assert!(answered.iter().all(|(_, r)| r.as_ref().is_ok_and(|r| r.accepted)));
+    assert_eq!(sc.delivering(), 0);
+    // Each root handed over once.
+    let sub = node.0.lock().unwrap().submitted.iter().map(|c| c.root).collect::<Vec<_>>();
+    assert_eq!(sub.len(), 2);
+    assert_ne!(sub[0], sub[1]);
+}

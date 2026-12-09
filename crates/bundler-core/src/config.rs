@@ -83,6 +83,16 @@ pub struct Config {
     pub assumed_root_proof_bytes: Option<(u64, u64)>,
     /// The most transfers a tree may hold (4,096 by shape).
     pub max_bundle_transfers: usize,
+    /// T-1 (decision record 2026-12-08, bundling throughput): cut the remainder sub-bundles and plan
+    /// the cap from the next block deadline and the predicted critical path, instead of the cadence
+    /// and gain triggers; hold proven parentless nodes made since the last cut for that cap.
+    pub deadline_cut: bool,
+    /// T-1: time kept before the deadline for the root check and `submitbundle`.
+    pub deliver_margin_ms: Ms,
+    /// The most cap merges in flight at once (was 1). The deadline cut may go up to twice this.
+    /// The most cap merges in flight at once for the trigger caps (was 1). The deadline cut makes one
+    /// cap a deadline whatever this is.
+    pub cap_flight_max: usize,
     /// The most transfers a sub-bundle takes (1 to `BUNDLE_LEAVES_MAX`; 4 by shape). A devnet sets 2
     /// to get two sub-bundles and a merge from four transfers (M2).
     pub sub_leaves_max: usize,
@@ -155,6 +165,9 @@ impl Default for Config {
             tx_overhead_bytes: 200,
             assumed_root_proof_bytes: None,
             max_bundle_transfers: 4096,
+            deadline_cut: false,
+            deliver_margin_ms: 10_000,
+            cap_flight_max: 1,
             sub_leaves_max: params::BUNDLE_LEAVES_MAX,
             class_age_blocks: 0,
             early_a: true,
