@@ -156,34 +156,41 @@ fn run(threads: usize, jobs: &[(u8, bool)]) -> (Vec<(u64, bool)>, Duration) {
 }
 
 #[test]
-fn workers_verify_at_once_and_release_in_queue_order() {
-    // The first proof is the slowest: with four workers the others finish first, and still come
-    // out after it.
+fn workers_verify_at_once_and_release_as_they_finish() {
+    // The first proof is the slowest: with four workers the others finish first and come out
+    // first (decision record 2026-12-08, V-6); it no longer holds them back.
     let jobs = [(30, true), (5, false), (5, true), (5, true)];
     let (got, took) = run(4, &jobs);
-    assert_eq!(got, vec![(0, true), (1, false), (2, true), (3, true)]);
+    assert_eq!(got.last(), Some(&(0, true)), "{got:?}");
+    let mut sorted = got.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec![(0, true), (1, false), (2, true), (3, true)]);
     // Four at once: about the slowest call (300 ms), not the sum (450 ms).
     assert!(took < Duration::from_millis(420), "{took:?}");
 }
 
 #[test]
-fn more_workers_give_the_same_verdicts_in_the_same_order() {
+fn more_workers_give_the_same_verdicts() {
+    // One worker releases in queue order; more workers give the same verdicts, in finish order.
     let jobs: Vec<(u8, bool)> = (0..12u8).map(|i| ((i * 7) % 5, i % 3 != 0)).collect();
     let (one, _) = run(1, &jobs);
+    assert_eq!(one.iter().map(|v| v.0).collect::<Vec<_>>(), (0..12).collect::<Vec<u64>>());
     for threads in [2, 3, 8] {
-        assert_eq!(run(threads, &jobs).0, one, "{threads} workers");
+        let mut got = run(threads, &jobs).0;
+        got.sort();
+        assert_eq!(got, one, "{threads} workers");
     }
 }
 
 #[test]
-fn wait_hands_back_the_next_verdict_in_queue_order() {
+fn wait_hands_back_the_next_finished_verdict() {
     let pool = VerifyPool::new(Arc::new(Timed), 2, 2);
     assert!(pool.try_submit(job(0, 20, true)).is_ok());
     assert!(pool.try_submit(job(1, 0, false)).is_ok());
     let first = pool.wait(Duration::from_secs(5)).expect("a verdict");
-    assert_eq!((first.job.tid, first.ok), (TaskId(0), true));
+    assert_eq!((first.job.tid, first.ok), (TaskId(1), false), "the fast one first");
     let second = pool.wait(Duration::from_secs(5)).expect("a verdict");
-    assert_eq!((second.job.tid, second.ok), (TaskId(1), false));
+    assert_eq!((second.job.tid, second.ok), (TaskId(0), true));
     assert!(pool.wait(Duration::from_millis(20)).is_none());
 }
 

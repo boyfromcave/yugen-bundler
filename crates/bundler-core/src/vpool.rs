@@ -4,14 +4,19 @@
 //! [`VerifyPool::drain`] collects finished verdicts without blocking, and
 //! [`crate::Bundler::finish_proof`] applies each.
 //!
-//! Several workers verify at once, but verdicts are released in the order their jobs were
-//! queued: a verdict that finishes early waits for every earlier one. The core therefore sees the
-//! same verdicts in the same order whatever the worker count; only the time changes.
+//! Several workers verify at once, and each verdict is released as soon as its check finishes
+//! (decision record 2026-12-08 bundling throughput, V-6): one slow check no longer holds back the
+//! verdicts queued after it. One order is kept: verdicts for the same task are released in the
+//! order their jobs were queued, so of two copies of one task the one queued first is applied
+//! first (as before). Across tasks the core never relied on queue order: [`crate::Bundler::finish_proof`]
+//! re-checks every verdict against the task's current state, and A and B verdicts already came
+//! from separate pools ([`SplitPool`]). With one worker the release order is the queue order.
 
 use crate::bundler::PendingProof;
 use crate::verify::ProofVerifier;
-use std::collections::BTreeMap;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use crate::types::TaskId;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,19 +37,39 @@ struct Queue {
     next: u64,
 }
 
-/// The verdict side: finished verdicts not yet released, and the next number to release.
+/// The verdict side: finished verdicts not yet released, and the queued, unreleased job numbers
+/// of each task.
 struct Out {
     rx: Receiver<(u64, Verdict)>,
     held: BTreeMap<u64, Verdict>,
-    next: u64,
+    open: HashMap<TaskId, BTreeSet<u64>>,
 }
 
 impl Out {
-    /// Moves the verdicts in queue order that are ready into `into`.
+    fn collect(&mut self) {
+        while let Ok((seq, v)) = self.rx.try_recv() {
+            self.held.insert(seq, v);
+        }
+    }
+
+    /// Releases the first finished verdict (lowest number) that no earlier job of its task waits
+    /// for, if any.
+    fn take(&mut self) -> Option<Verdict> {
+        let seq = *self.held.iter().find(|(s, v)| self.open.get(&v.job.tid).and_then(|o| o.first()) == Some(s))?.0;
+        let v = self.held.remove(&seq).unwrap();
+        if let Some(o) = self.open.get_mut(&v.job.tid) {
+            o.remove(&seq);
+            if o.is_empty() {
+                self.open.remove(&v.job.tid);
+            }
+        }
+        Some(v)
+    }
+
+    /// Moves every verdict that may be released into `into`.
     fn release(&mut self, into: &mut Vec<Verdict>) {
-        while let Some(v) = self.held.remove(&self.next) {
+        while let Some(v) = self.take() {
             into.push(v);
-            self.next += 1;
         }
     }
 }
@@ -82,7 +107,7 @@ impl VerifyPool {
                     .expect("spawn a verifier thread")
             })
             .collect();
-        Self { queue: Mutex::new(Queue { tx: Some(tx), next: 0 }), out: Mutex::new(Out { rx, held: BTreeMap::new(), next: 0 }), workers }
+        Self { queue: Mutex::new(Queue { tx: Some(tx), next: 0 }), out: Mutex::new(Out { rx, held: BTreeMap::new(), open: HashMap::new() }), workers }
     }
 
     /// The number of worker threads.
@@ -94,44 +119,54 @@ impl VerifyPool {
     pub fn try_submit(&self, job: PendingProof) -> Result<(), PendingProof> {
         let mut q = self.queue.lock().unwrap();
         let seq = q.next;
+        let tid = job.tid;
+        // Registered before the send, so a verdict that finishes at once finds its number.
+        self.out.lock().unwrap().open.entry(tid).or_default().insert(seq);
         match q.tx.as_ref().expect("pool open").try_send((seq, job)) {
             Ok(()) => {
                 q.next += 1;
                 Ok(())
             }
-            Err(TrySendError::Full((_, j))) | Err(TrySendError::Disconnected((_, j))) => Err(j),
+            Err(TrySendError::Full((_, j))) | Err(TrySendError::Disconnected((_, j))) => {
+                let mut o = self.out.lock().unwrap();
+                if let Some(s) = o.open.get_mut(&tid) {
+                    s.remove(&seq);
+                    if s.is_empty() {
+                        o.open.remove(&tid);
+                    }
+                }
+                Err(j)
+            }
         }
     }
 
-    /// Every verdict finished so far whose earlier jobs are finished too, in queue order; never
-    /// blocks.
+    /// Every verdict finished so far, as it finished (a later verdict of the same task waits for
+    /// that task's earlier ones); never blocks.
     pub fn drain(&self) -> Vec<Verdict> {
         let mut out = Vec::new();
         let mut o = self.out.lock().unwrap();
-        while let Ok((seq, v)) = o.rx.try_recv() {
-            o.held.insert(seq, v);
-        }
+        o.collect();
         o.release(&mut out);
         out
     }
 
-    /// Wait up to `timeout` for the next verdict in queue order (for tests and an idle loop; the
-    /// job loop uses [`Self::drain`]).
+    /// Wait up to `timeout` for the next verdict that may be released (for tests and an idle
+    /// loop; the job loop uses [`Self::drain`]).
     pub fn wait(&self, timeout: Duration) -> Option<Verdict> {
         let end = Instant::now() + timeout;
-        let mut o = self.out.lock().unwrap();
         loop {
-            let next = o.next;
-            if let Some(v) = o.held.remove(&next) {
-                o.next += 1;
-                return Some(v);
-            }
-            match o.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok((seq, v)) => {
-                    o.held.insert(seq, v);
+            {
+                // Not held across the sleep: `try_submit` takes this lock too.
+                let mut o = self.out.lock().unwrap();
+                o.collect();
+                if let Some(v) = o.take() {
+                    return Some(v);
                 }
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return None,
             }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
