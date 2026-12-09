@@ -343,3 +343,28 @@ binary route or `submittransfer`.
 | Deferred System B | `--defer-b` (`--b-checks`, `--b-timeout-s`, `--b-pending-max`); node with ycash6 split checks | off |
 | Binary upload route | `--wallet-binary` (on the wallet listener) | off |
 | Reserve then upload | `--wallet-reserve` (`--reserve-ttl-s`, `--reserve-max`, `--reserve-per-client`) | off |
+
+## 8. Load test (`bundler-sim`, `arrival_load`)
+
+`cargo run --release -p bundler-sim --bin arrival_load -- --secs 15 --rates 20,60 --threads 16`
+feeds synthetic transfers of real size (System A proof 650,000 bytes, System B 760,000; mock
+proofs, so no proof verification time) at a fixed rate from 16 submitting threads, once with the
+proofs held in the core (today) and once through the intake (disk blob store and disk event log).
+A counting allocator measures the heap. Measured 2026-12-09 on an Apple laptop (APFS, where a sync
+is a full flush), 15 s per run:
+
+| Path | Rate | Admitted | Peak heap | Bundler copies per transfer | Admission p50 / p99 | Arrival to planner avg / max | Log hop avg / max | Blobs on disk |
+|---|---|---|---|---|---|---|---|---|
+| inline (today) | 20/s | 300 | 425 MB | 1 resident + 1 transient | 1.7 / 3.5 ms | 1.9 / 3.8 ms | - | - |
+| intake | 20/s | 300 | 4 MB | 0 resident + 1 transient | 30.9 / 58.4 ms | 33.2 / 100.6 ms | 4.7 / 30.3 ms | 423 MB |
+| inline (today) | 60/s | 900 | 1,272 MB | 1 resident + 1 transient | 2.3 / 4.1 ms | 2.5 / 16.1 ms | - | - |
+| intake | 60/s | 900 (59.4/s achieved) | 25 MB | 0 resident + 1 transient | 254 / 366 ms | 241 / 415 ms | 50 / 138 ms | 1,269 MB |
+
+"Copies" counts heap bytes the bundler allocated per transfer beyond the received body, in units of
+one transfer's proofs: the transient one is the mock verifier's comparison (inline) or hashing the
+proofs for their digests (intake). Reading: the intake keeps the planner's heap flat (records only)
+where today's path grows by 1.41 MB per held transfer; its cost is the synced writes of two blobs
+and one log frame per transfer, about 30 ms at 20/s and enough at 60/s on this disk to need all 16
+submitting threads (59.4/s achieved). Nothing was refused `busy` in any run. A server disk whose
+sync is cheaper, or group commit of the log (one sync for several appends), would lower it; neither
+is needed for 20/s. Node checks are not in these figures (§4 for their cost).
