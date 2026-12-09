@@ -249,3 +249,97 @@ is reached), and the refused-submission charge. Status is read as before with
 `submittransfer`; POST them to `/v1/transfer/<route>` with the two headers; read `result` exactly
 as from `submittransfer`. A bundler that does not serve the route answers `400` (its body is not
 JSON-RPC) or `404`: fall back to `submittransfer`.
+
+## 6. Wallet route: reserve, then upload (`--wallet-reserve`)
+
+The wallet first sends the small record; the bundler runs the cheap checks and answers with a
+short-lived reservation; the wallet then uploads the transaction against it. A transfer that fails
+the cheap checks costs the bundler about 4 KB in and no proof bytes, and a nullifier already held
+or reserved gets no upload slot. Off by default; the JSON and binary routes are unchanged.
+
+### 6.1 Reserve
+
+```
+POST /v1/reserve
+Content-Type: application/json
+Content-Length: <= 65,536
+
+{"route": "leaf" | "deposit",
+ "record": "<hex: transfer (§7.1 encoding) || vout (iff VB) || vin (deposit), as in a bundle record, §15.1>",
+ "proof_len": [<System A proof bytes>, <System B proof bytes>],
+ "size": <bytes of the transaction that will be uploaded>,
+ "sha256": "<64 hex: SHA-256 of those bytes>"}
+```
+
+Checks, in order, none reading a proof: the listener's caps (`--reserve-max` live reservations in
+all, `busy` past it; `--reserve-per-client` per client, HTTP `429` past it); the planner's lag
+(`busy`); the record decodes and matches the route (`malformed`, `wrong-route`); its anchor is in
+the window (`anchor-window`); no nullifier is spent (`spent`); the declared proof lengths are within
+the consensus maxima (`malformed`); the fee pays for the declared weight (`fee-too-low`); no
+nullifier is held by another transfer it does not out-pay (`conflict`) or by itself (`duplicate`);
+no live reservation holds the same `nf_1` (`conflict`); `size` holds the record and both proofs
+and is at most 1,835,008. A client banned for bad proofs gets `busy`. A refusal costs the client
+the submit cost of its rate bucket, as a refused submission does.
+
+Answer (HTTP 200, JSON-RPC 2.0 envelope, `id` null):
+
+```
+{"result": {"nf1": "<hex>", "route": "leaf", "accepted": true, "reason": null,
+            "reservation": "<32 hex>", "upload": "/v1/upload/<32 hex>",
+            "expires_ms": 60000, "size": <n>}, ...}
+```
+
+or `"accepted": false` with `reason` (the `submittransfer` values). Nothing is admitted by a
+reservation; `gettransferstatus` says `unknown` until the upload.
+
+### 6.2 Upload
+
+```
+POST /v1/upload/<reservation>
+Content-Type: application/octet-stream
+Content-Length: <exactly the reserved size>
+X-Yugen-Sha256: <optional; if sent, must be the reserved digest>
+
+<the transaction bytes, as for the binary route>
+```
+
+Refused before the body is read: an unknown or expired reservation, or one made by another client
+(`404`); a `Content-Length` other than the reserved size, or a declared digest other than the
+reserved one (`400`). A reservation is used once, whatever the outcome. The body must hash to the
+reserved digest (`400`, nothing submitted). It is then submitted exactly as the binary route
+submits (same checks, answers and per-client limits), and the answer is that route's. An upload
+whose transfer is not the reserved `nf_1` is charged the submit cost.
+
+**Wallet side (ycash6 and yewd).** Build the transaction as for `submittransfer`. Send the record
+(the transfer encoding, plus the output vector and deposit inputs where present), the two proof
+lengths, the transaction's size and SHA-256 to `/v1/reserve`. On `accepted`, POST the transaction
+to the returned `upload` path within `expires_ms`; on a refusal, show it as a refused send without
+uploading; on `busy` or `429`, retry later. Both steps happen behind one send action. A bundler that
+does not serve the route answers `404` or a JSON-RPC error with no `reservation`: fall back to the
+binary route or `submittransfer`.
+
+### 6.3 What an attacker can still make the bundler spend
+
+- Per reservation request: one token of its rate bucket, a body of at most 64 KiB, a record decode
+  and the core's cheap checks (microseconds). A refused one costs it the submit cost.
+- Per reservation granted: one of `--reserve-per-client` slots and one of `--reserve-max` for up to
+  `--reserve-ttl-s`, and one `nf_1` blocked for others meanwhile. A client can squat at most
+  `per_client` slots, and the listener's total bounds everyone; an `nf_1` blocked by a squatter
+  belongs to a transfer whose record the squatter knows, which in practice is its own.
+- Per upload with a valid reservation: reading at most the reserved size (1.75 MiB), one SHA-256,
+  then the node's full check as on the other routes. **A well-formed record with bad proofs still
+  costs one full proof verification** (or, with deferred System B, one System A check plus one
+  background System B check and the level-0 jobs started before the verdict, §4). That is bounded
+  by the same per-client limits and the bad-proof strikes, not removed.
+- Open question (not implemented): a stamp (proof of work a phone can pay in about a second) or a
+  fee bond on the reservation would make bad proofs cost the sender; it is a wallet protocol change,
+  not consensus (decision record R-Q1).
+
+## 7. Settings a deploy uses to switch each part on
+
+| Part | Setting | Default |
+|---|---|---|
+| Blob store, intake, event log, planner on records | `--blob-dir <dir>` (`--blob-max-bytes`, `--intake-max-lag`) | off |
+| Deferred System B | `--defer-b` (`--b-checks`, `--b-timeout-s`, `--b-pending-max`); node with ycash6 split checks | off |
+| Binary upload route | `--wallet-binary` (on the wallet listener) | off |
+| Reserve then upload | `--wallet-reserve` (`--reserve-ttl-s`, `--reserve-max`, `--reserve-per-client`) | off |

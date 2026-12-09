@@ -533,6 +533,25 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
         Ok(wire::SubmitTransferReply { nf1: Hash32(r.nf1.unwrap_or([0; 32])), route: wire::Route::Bundle, accepted: r.accepted(), reason })
     }
 
+    fn reserve_check(&self, route: wire::Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, wire::TransferRefusal> {
+        // Capacity: the planner's lag at its bound means an upload would be refused busy anyway.
+        if self.intake.as_ref().is_some_and(|i| i.log.lag(crate::intake::PLANNER) >= i.max_lag) {
+            return Err(wire::TransferRefusal::Busy);
+        }
+        let rec = statement::split_record(record).map_err(|_| wire::TransferRefusal::Malformed)?;
+        let leaf = rec.transfer.flags() & FLAG_LEAFFEE != 0;
+        // The route the upload will name: leaf transfers carry LEAFFEE, deposits and bundle-only ones do not.
+        if leaf != (route == wire::Route::Leaf) || (route == wire::Route::Deposit) != (rec.transfer.value_balance < 0) {
+            return Err(wire::TransferRefusal::WrongRoute);
+        }
+        let bytes = rec.transfer.encode();
+        let r = self.with(|b, _| b.mempool.cheap_check(&b.cfg, &b.chain, &bytes, rec.vout.as_deref(), &rec.vin, proof_len));
+        match r {
+            Ok(nf1) => Ok(Hash32(nf1)),
+            Err((_, a)) => Err(admit_reason(a).unwrap_or(wire::TransferRefusal::Malformed)),
+        }
+    }
+
     fn transfer_status(&self, nf1: &Hash32) -> Result<wire::TransferStatus, ApiError> {
         let (status, txid) = self.with(|b, _| (b.status(&nf1.0), b.mempool.mined_txid.get(&nf1.0).copied()));
         Ok(match status {

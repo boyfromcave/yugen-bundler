@@ -50,6 +50,29 @@ pub const BINARY_PATH: &str = "/v1/transfer/";
 /// The header carrying the SHA-256 of a binary body (64 hex digits, either case).
 pub const SHA256_HEADER: &str = "X-Yugen-Sha256";
 
+/// Reserve-then-upload paths (docs/arrival-path.md §6).
+pub const RESERVE_PATH: &str = "/v1/reserve";
+pub const UPLOAD_PATH: &str = "/v1/upload/";
+/// A reservation request's body cap: a record (about 2 KB, more with a deposit's inputs) in hex.
+pub const RESERVE_BODY_MAX: usize = 64 * 1024;
+
+/// Reserve-then-upload settings (docs/arrival-path.md §6).
+#[derive(Debug, Clone, Copy)]
+pub struct ReserveConfig {
+    /// A reservation's life: the upload must start within it.
+    pub ttl: Duration,
+    /// Live reservations at most, across every client.
+    pub max: usize,
+    /// Live reservations of one client at most.
+    pub per_client: usize,
+}
+
+impl Default for ReserveConfig {
+    fn default() -> Self {
+        Self { ttl: Duration::from_secs(60), max: 1024, per_client: 2 }
+    }
+}
+
 /// A per-client token bucket: `burst` tokens, refilled at `per_sec`. Every request costs one token
 /// before its body is read; `submittransfer` costs `submit_cost` in all.
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +135,8 @@ pub struct Config {
     pub binary_upload: bool,
     /// The binary route's body cap.
     pub binary_body_max: usize,
+    /// Serve reserve-then-upload (docs/arrival-path.md §6); `None` (the default): not served.
+    pub reserve: Option<ReserveConfig>,
 }
 
 impl Config {
@@ -135,6 +160,7 @@ impl Config {
             batch_inflight: 0,
             binary_upload: false,
             binary_body_max: BINARY_BODY_MAX,
+            reserve: None,
         }
     }
 }
@@ -150,6 +176,7 @@ struct Pending {
 /// requests in flight.
 #[derive(Default)]
 struct Guards {
+    reservations: Mutex<Reservations>,
     buckets: Mutex<Lru>,
     nets: Mutex<Lru>,
     /// Submissions in flight per network (IPv6 /48, IPv4 /24): one, so one network never holds
@@ -443,6 +470,7 @@ impl Default for Config {
             batch_inflight: BATCH_INFLIGHT,
             binary_upload: false,
             binary_body_max: BINARY_BODY_MAX,
+            reserve: None,
         }
     }
 }
@@ -767,6 +795,14 @@ fn handle<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards: &G
     if cfg.binary_upload && req.path().starts_with(BINARY_PATH) {
         return binary_upload(req, api, cfg, guards, client);
     }
+    if let Some(rc) = &cfg.reserve {
+        if req.path() == RESERVE_PATH {
+            return reserve_route(req, api, cfg, rc, guards, client);
+        }
+        if req.path().starts_with(UPLOAD_PATH) {
+            return upload_route(req, api, cfg, guards, client);
+        }
+    }
     // A credentialed listener reads up to the batch cap; a body over `body_max` must then be a
     // `submittransfers` call (checked once the method is known).
     let read_max = if batch_served(cfg) { cfg.body_max.max(cfg.batch_body_max) } else { cfg.body_max };
@@ -977,6 +1013,161 @@ fn submit_raw<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, guards
     submit_done(hold, cfg, guards, client, &result);
     req.respond(200, envelope(true, Value::Null, result.clone()));
     Some(result)
+}
+
+/// A live reservation (docs/arrival-path.md §6).
+struct Reservation {
+    client: Option<IpAddr>,
+    nf1: Hash32,
+    leaf: bool,
+    size: usize,
+    sha256: [u8; 32],
+    until: Instant,
+}
+
+#[derive(Default)]
+struct Reservations {
+    by_token: HashMap<[u8; 16], Reservation>,
+}
+
+impl Reservations {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        self.by_token.retain(|_, r| r.until > now);
+    }
+}
+
+/// 16 unpredictable bytes: the standard library's per-process random hash keys, a counter and the
+/// clock, through SHA-256.
+fn token() -> [u8; 16] {
+    use std::hash::{BuildHasher, Hasher};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let mut seed = Vec::new();
+    for _ in 0..4 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_usize(N.fetch_add(1, Ordering::Relaxed));
+        seed.extend_from_slice(&h.finish().to_le_bytes());
+    }
+    seed.extend_from_slice(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()).to_le_bytes());
+    sha256_of(&seed)[..16].try_into().unwrap()
+}
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// `POST /v1/reserve`: the record and the upload's size and digest; the cheap checks; a
+/// short-lived reservation the upload must present.
+fn reserve_route<R: HttpReq>(mut req: R, api: &dyn BundlerApi, cfg: &Config, rc: &ReserveConfig, guards: &Guards, client: Option<IpAddr>) {
+    let fail = |req: R, status: u16, e: ApiError| req.respond(status, envelope(true, Value::Null, Err(e)));
+    let Some(len) = req.body_len() else { return fail(req, 411, ApiError::new(codes::INVALID_REQUEST, "Content-Length required")) };
+    if len > RESERVE_BODY_MAX {
+        return fail(req, 413, ApiError::new(codes::TOO_LARGE, "body too large"));
+    }
+    let body = match read_exact_body(&mut req, cfg, len) {
+        Ok(b) => b,
+        Err((st, e)) => return fail(req, st, e),
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return fail(req, 400, ApiError::new(codes::PARSE, e.to_string())),
+    };
+    let route = match v["route"].as_str() {
+        Some("leaf") => bundler_proto::Route::Leaf,
+        Some("deposit") => bundler_proto::Route::Deposit,
+        _ => return fail(req, 200, bad("route: leaf or deposit")),
+    };
+    let record = v["record"].as_str().and_then(unhex);
+    let lens: Option<Vec<u64>> = v["proof_len"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect());
+    let size = v["size"].as_u64().map(|n| n as usize);
+    let sha = v["sha256"].as_str().and_then(parse_sha256);
+    let (Some(record), Some(lens), Some(size), Some(sha)) = (record, lens, size, sha) else {
+        return fail(req, 200, bad("record, proof_len [a, b], size and sha256 required"));
+    };
+    let [la, lb] = lens[..] else { return fail(req, 200, bad("proof_len: two lengths")) };
+    // The upload's size is bounded and must hold at least the record and both proofs.
+    if size == 0 || size > cfg.binary_body_max || (size as u64) < la + lb + record.len() as u64 {
+        return fail(req, 200, bad("size out of range"));
+    }
+    let answer = |req: R, nf1: Hash32, reason: Option<bundler_proto::TransferRefusal>, extra: Value| {
+        let mut r = json!({"nf1": nf1.to_string(), "route": route, "accepted": reason.is_none(), "reason": reason});
+        if let (Value::Object(m), Value::Object(x)) = (&mut r, extra) {
+            m.extend(x);
+        }
+        req.respond(200, envelope(true, Value::Null, Ok(r)))
+    };
+    // The client's and the listener's reservation caps.
+    {
+        let mut rs = guards.reservations.lock().unwrap();
+        rs.prune();
+        let mine = rs.by_token.values().filter(|r| r.client == client).count();
+        if rs.by_token.len() >= rc.max {
+            drop(rs);
+            return answer(req, Hash32([0; 32]), Some(bundler_proto::TransferRefusal::Busy), json!({}));
+        }
+        if mine >= rc.per_client.max(1) {
+            drop(rs);
+            return fail(req, 429, limited("too many reservations"));
+        }
+    }
+    let checked = bundler_proto::with_client(client, || api.reserve_check(route, &record, [la, lb]));
+    let nf1 = match checked {
+        Ok(n) => n,
+        Err(why) => {
+            // A refusal costs the client the submit cost, as a refused submission does.
+            if let (Some(rl), Some(ip)) = (&cfg.rate, client) {
+                guards.charge(ip, rl, rl.submit_cost);
+            }
+            return answer(req, Hash32([0; 32]), Some(why), json!({}));
+        }
+    };
+    let mut rs = guards.reservations.lock().unwrap();
+    // One live reservation per nf_1: a second one (a double spend, or the same transfer twice) waits.
+    if rs.by_token.values().any(|r| r.nf1 == nf1) {
+        drop(rs);
+        return answer(req, nf1, Some(bundler_proto::TransferRefusal::Conflict), json!({}));
+    }
+    let t = token();
+    rs.by_token.insert(t, Reservation { client, nf1, leaf: route == bundler_proto::Route::Leaf, size, sha256: sha, until: Instant::now() + rc.ttl });
+    drop(rs);
+    answer(req, nf1, None, json!({"reservation": hex_of(&t), "upload": format!("{UPLOAD_PATH}{}", hex_of(&t)), "expires_ms": rc.ttl.as_millis() as u64, "size": size}))
+}
+
+/// `POST /v1/upload/<reservation>`: the raw transaction. Refused before the body is read unless the
+/// reservation is live, this client's, and `Content-Length` is the reserved size (and any
+/// `X-Yugen-Sha256` the reserved digest). A reservation is used once, whatever the outcome.
+fn upload_route<R: HttpReq>(req: R, api: &dyn BundlerApi, cfg: &Config, guards: &Guards, client: Option<IpAddr>) {
+    let fail = |req: R, status: u16, e: ApiError| req.respond(status, envelope(true, Value::Null, Err(e)));
+    let t: Option<[u8; 16]> = unhex(req.path().trim_start_matches(UPLOAD_PATH)).and_then(|b| b.try_into().ok());
+    let res = t.and_then(|t| {
+        let mut rs = guards.reservations.lock().unwrap();
+        rs.prune();
+        match rs.by_token.get(&t) {
+            Some(r) if r.client == client => rs.by_token.remove(&t),
+            _ => None,
+        }
+    });
+    let Some(r) = res else { return fail(req, 404, ApiError::new(codes::INVALID_PARAMS, "no such reservation")) };
+    if req.body_len() != Some(r.size) {
+        return fail(req, 400, ApiError::new(codes::INVALID_PARAMS, "Content-Length is not the reserved size"));
+    }
+    if req.header(SHA256_HEADER).is_some_and(|v| parse_sha256(&v) != Some(r.sha256)) {
+        return fail(req, 400, ApiError::new(codes::INVALID_PARAMS, "digest is not the reserved one"));
+    }
+    let got = submit_raw(req, api, cfg, guards, client, r.leaf, r.size, r.sha256);
+    // An upload whose transfer is not the reserved one: charged as a refused submission.
+    if let (Some(Ok(v)), Some(ip), Some(rl)) = (&got, client, &cfg.rate) {
+        if v["nf1"].as_str().and_then(Hash32::parse) != Some(r.nf1) {
+            guards.charge(ip, rl, rl.submit_cost);
+        }
+    }
 }
 
 fn sha256_of(b: &[u8]) -> [u8; 32] {

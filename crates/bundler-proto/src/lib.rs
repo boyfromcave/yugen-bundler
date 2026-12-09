@@ -64,6 +64,14 @@ pub trait BundlerApi: Send + Sync + 'static {
         let _ = (payout, after);
         Err(ApiError::new(codes::METHOD_NOT_FOUND, "getbundlenotices: not served"))
     }
+    /// Reserve-then-upload (docs/arrival-path.md §6): the cheap checks of a transfer from its
+    /// record alone (`transfer || vout || vin`, §15.1) and its declared proof lengths: decoding and
+    /// route, the fee for its weight, the anchor window, nullifiers spent or held, proof size limits,
+    /// capacity. `Ok(nf1)` when an upload may follow. Never checks a proof.
+    fn reserve_check(&self, route: Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, TransferRefusal> {
+        let _ = (route, record, proof_len);
+        Err(TransferRefusal::Busy)
+    }
     /// The miner known by `payout` leaves: its leases are released at once (autoscaling). Returns
     /// whether such a miner was registered.
     fn leave(&self, payout: &Bytes) -> Result<bool, ApiError> {
