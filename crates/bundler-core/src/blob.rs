@@ -249,10 +249,12 @@ impl BlobStore for DiskBlobStore {
     }
 }
 
+type MemMap = HashMap<BlobKey, (Vec<u8>, std::time::Instant)>;
+
 /// A store in memory: tests and the simulation.
 pub struct MemBlobStore {
     capacity: u64,
-    inner: Mutex<(HashMap<BlobKey, (Vec<u8>, std::time::Instant)>, u64)>,
+    inner: Mutex<(MemMap, u64)>,
 }
 
 impl MemBlobStore {
