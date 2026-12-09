@@ -72,6 +72,12 @@ pub trait NodeRpc {
     fn check_transfer_mode(&self, tx: &[u8], route: &str, _checks: Checks) -> Result<(B32, Option<Checks>), RpcError> {
         self.check_transfer(tx, route).map(|nf1| (nf1, None))
     }
+    /// [`NodeRpc::check_transfer_mode_within`] with the pass's binding (ycash6 `yugen_checktransfer`
+    /// fields `txid`, `proof_sha256`, `anchor_height`, `reg_root`, `tip_height`, `tip_hash`), `None`
+    /// when the node returned none. The default returns none.
+    fn check_transfer_bound(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>, Option<PassCtx>), RpcError> {
+        self.check_transfer_mode_within(tx, route, checks, timeout).map(|(n, e)| (n, e, None))
+    }
     /// [`NodeRpc::check_transfer_mode`] with its own deadline (a batch item's remaining time).
     fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, _timeout: std::time::Duration) -> Result<(B32, Option<Checks>), RpcError> {
         self.check_transfer_mode(tx, route, checks)
@@ -80,6 +86,39 @@ pub trait NodeRpc {
     /// the mempool counted. `txid` in transaction (internal) byte order. The default: unspent.
     fn coin_unspent(&self, _txid: &[u8; 32], _index: u32) -> Result<bool, RpcError> {
         Ok(true)
+    }
+}
+
+/// What a proof pass was bound to: the transaction, the bytes of each proof the call verified, and
+/// the chain context it was checked in (docs/arrival-path.md §4). Two passes combine only when
+/// [`PassCtx::binds`] holds and each one's proof digest is the digest of the bytes held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassCtx {
+    /// As the node sends it (display order); compared, never interpreted.
+    pub txid: B32,
+    /// SHA-256 of the System A and System B proofs the call verified (`None`: not run).
+    pub proof_sha256: [Option<B32>; 2],
+    pub anchor_height: u32,
+    pub reg_root: B32,
+    pub tip_height: u32,
+    pub tip_hash: B32,
+}
+
+impl PassCtx {
+    /// Same transaction, anchor, registry root and tip.
+    pub fn binds(&self, o: &PassCtx) -> bool {
+        self.txid == o.txid && self.anchor_height == o.anchor_height && self.reg_root == o.reg_root && self.tip_height == o.tip_height && self.tip_hash == o.tip_hash
+    }
+    fn parse(v: &Value) -> Option<PassCtx> {
+        let h = |x: &Value| hexv::<32>(x);
+        Some(PassCtx {
+            txid: h(&v["txid"])?,
+            proof_sha256: [h(&v["proof_sha256"]["a"]), h(&v["proof_sha256"]["b"])],
+            anchor_height: u32::try_from(v["anchor_height"].as_u64()?).ok()?,
+            reg_root: h(&v["reg_root"])?,
+            tip_height: u32::try_from(v["tip_height"].as_u64()?).ok()?,
+            tip_hash: h(&v["tip_hash"])?,
+        })
     }
 }
 
@@ -198,6 +237,10 @@ impl NodeRpc for Ycashd {
     }
 
     fn check_transfer_mode_within(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>), RpcError> {
+        self.check_transfer_bound(tx, route, checks, timeout).map(|(n, e, _)| (n, e))
+    }
+
+    fn check_transfer_bound(&self, tx: &[u8], route: &str, checks: Checks, timeout: std::time::Duration) -> Result<(B32, Option<Checks>, Option<PassCtx>), RpcError> {
         let mode = match checks {
             Checks::Cheap => "cheap",
             Checks::Proofs => "proofs",
@@ -227,7 +270,7 @@ impl NodeRpc for Ycashd {
                 _ => None,
             },
         };
-        Ok((nf1, echo))
+        Ok((nf1, echo, PassCtx::parse(&v)))
     }
 
     fn coin_unspent(&self, txid: &[u8; 32], index: u32) -> Result<bool, RpcError> {

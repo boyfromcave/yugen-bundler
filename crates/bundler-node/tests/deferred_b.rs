@@ -4,7 +4,8 @@
 
 use bundler_core::api::CoreApi;
 use bundler_core::{testkit, Bundler, Config, MockVerifier};
-use bundler_node::node::{BundleReply, Checks, NodeBlock, NodeRpc};
+use bundler_node::node::{BundleReply, Checks, NodeBlock, NodeRpc, PassCtx};
+use std::collections::VecDeque;
 use bundler_node::rpc::RpcError;
 use bundler_node::serve::{DeferB, NodeFed, NodeVerifiedWallet};
 
@@ -29,6 +30,34 @@ struct SplitNode {
     a_calls: Arc<AtomicUsize>,
     b_calls: Arc<AtomicUsize>,
     full_calls: Arc<AtomicUsize>,
+    proofs_calls: Arc<AtomicUsize>,
+    /// Returns no binding fields (an older node).
+    unbound: bool,
+    /// The tip each call sees, in order (the last one stays).
+    tips: Arc<Mutex<VecDeque<(u32, [u8; 32])>>>,
+    /// The System B digest the node reports differs from the bytes sent (other bytes under the txid).
+    other_b: bool,
+}
+
+impl SplitNode {
+    fn tip(&self) -> (u32, [u8; 32]) {
+        let mut t = self.tips.lock().unwrap();
+        if t.len() > 1 { t.pop_front().unwrap() } else { t.front().copied().unwrap_or((TIP, [7; 32])) }
+    }
+    /// The binding of a pass over `tx` verifying `systems`.
+    fn ctx(&self, tx: &[u8], a: bool, b: bool) -> Option<PassCtx> {
+        if self.unbound {
+            return None;
+        }
+        let p = tx::parse(tx).ok()?.submission.proofs;
+        let sha = bundler_core::blob::blob_key;
+        let mut pb = sha(&p.b);
+        if self.other_b {
+            pb[0] ^= 1;
+        }
+        let (h, hash) = self.tip();
+        Some(PassCtx { txid: sha(tx), proof_sha256: [a.then(|| sha(&p.a)), b.then_some(pb)], anchor_height: TIP - 10, reg_root: [3; 32], tip_height: h, tip_hash: hash })
+    }
 }
 
 impl NodeRpc for SplitNode {
@@ -55,6 +84,16 @@ impl NodeRpc for SplitNode {
         }
         Ok([0; 32])
     }
+    fn check_transfer_bound(&self, tx: &[u8], route: &str, checks: Checks, _t: Duration) -> Result<([u8; 32], Option<Checks>, Option<PassCtx>), RpcError> {
+        let (n, echo) = self.check_transfer_mode(tx, route, checks)?;
+        let ctx = match echo {
+            Some(Checks::ProofA) => self.ctx(tx, true, false),
+            Some(Checks::ProofB) => self.ctx(tx, false, true),
+            Some(Checks::Proofs) => self.ctx(tx, true, true),
+            _ => None,
+        };
+        Ok((n, echo, ctx))
+    }
     fn check_transfer_mode(&self, tx: &[u8], route: &str, checks: Checks) -> Result<([u8; 32], Option<Checks>), RpcError> {
         match checks {
             Checks::ProofA if self.split => {
@@ -74,6 +113,10 @@ impl NodeRpc for SplitNode {
             }
             // A node without the split modes refuses the value.
             Checks::ProofA | Checks::ProofB => Err(RpcError::Node(-8, "unknown checks value".into())),
+            Checks::Proofs => {
+                self.proofs_calls.fetch_add(1, Ordering::SeqCst);
+                self.check_transfer(tx, route).map(|n| (n, Some(Checks::Proofs)))
+            }
             _ => self.check_transfer(tx, route).map(|n| (n, Some(Checks::Proofs))),
         }
     }
@@ -190,5 +233,57 @@ fn a_node_without_split_modes_gets_the_full_check() {
     let (nf1, raw) = leaf(&wallet, 1, false);
     assert_eq!(submit(&fed, &raw), (true, None));
     assert_eq!(node.full_calls.load(Ordering::SeqCst), 1);
+    assert!(api.with(|b, _| b.mempool.entries.contains_key(&nf1) && b.b_pending.is_empty()));
+}
+
+fn tips(v: &[(u32, u8)]) -> Arc<Mutex<VecDeque<(u32, [u8; 32])>>> {
+    Arc::new(Mutex::new(v.iter().map(|&(h, x)| (h, [x; 32])).collect()))
+}
+
+#[test]
+fn passes_at_different_tips_rerun_system_a_at_the_new_tip() {
+    // A at tip 1, B at tip 2: A again at tip 2 (the third call), then combined.
+    let node = SplitNode { split: true, tips: tips(&[(TIP, 1), (TIP + 1, 2)]), ..Default::default() };
+    let (wallet, api, fed) = setup(node.clone(), Some(DeferB::default()));
+    let (nf1, raw) = leaf(&wallet, 1, false);
+    assert_eq!(submit(&fed, &raw), (true, None));
+    wait(|| api.with(|b, _| b.b_pending.is_empty()));
+    assert!(api.with(|b, _| b.mempool.entries.contains_key(&nf1)));
+    assert_eq!(node.a_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(node.proofs_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn same_height_after_a_reorg_never_combines_across_tips() {
+    // A at (h, x), B at (h, y), A again at (h, z): no pair agrees, so the combined check decides.
+    let node = SplitNode { split: true, tips: tips(&[(TIP, 1), (TIP, 2), (TIP, 3), (TIP, 4)]), ..Default::default() };
+    let (wallet, api, fed) = setup(node.clone(), Some(DeferB::default()));
+    let (nf1, raw) = leaf(&wallet, 1, false);
+    assert_eq!(submit(&fed, &raw), (true, None));
+    wait(|| api.with(|b, _| b.b_pending.is_empty()));
+    assert!(api.with(|b, _| b.mempool.entries.contains_key(&nf1)));
+    assert_eq!(node.proofs_calls.load(Ordering::SeqCst), 1, "fell back to the combined check");
+}
+
+#[test]
+fn other_proof_bytes_under_one_txid_never_pass() {
+    // The node's System B digest is not the digest of the bytes held: no pass ever combines, the
+    // combined check names other bytes too, and the transfer is evicted at the deadline.
+    let node = SplitNode { split: true, other_b: true, ..Default::default() };
+    let (wallet, api, fed) = setup(node.clone(), Some(DeferB { timeout: Duration::from_millis(300), retry: Duration::from_millis(20), ..Default::default() }));
+    let (nf1, raw) = leaf(&wallet, 1, false);
+    assert_eq!(submit(&fed, &raw), (true, None));
+    wait(|| !api.with(|b, _| b.mempool.entries.contains_key(&nf1)));
+    assert!(node.proofs_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn a_node_without_binding_fields_gets_the_full_check() {
+    let node = SplitNode { split: true, unbound: true, ..Default::default() };
+    let (wallet, api, fed) = setup(node.clone(), Some(DeferB::default()));
+    let (nf1, raw) = leaf(&wallet, 1, false);
+    assert_eq!(submit(&fed, &raw), (true, None));
+    assert_eq!(node.full_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(node.b_calls.load(Ordering::SeqCst), 0);
     assert!(api.with(|b, _| b.mempool.entries.contains_key(&nf1) && b.b_pending.is_empty()));
 }

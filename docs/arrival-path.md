@@ -154,6 +154,24 @@ only for the systems listed, and a transfer is fully checked only with passes co
 for the same bytes. A node that refuses the new values, or answers anything but `["a"]`, gets the
 full check (`"proofs"` / `"all"`), as before. Off by default.
 
+**Combining the two passes.** A transfer is fully checked only with an "a" pass and a "b" pass
+that the node bound (fields `txid`, `proof_sha256` `{a, b}`, `anchor_height`, `reg_root`,
+`tip_height`, `tip_hash`) and that agree on `txid`, `anchor_height`, `reg_root`, `tip_height` and
+`tip_hash`, each naming in `proof_sha256` the SHA-256 of the proof bytes the bundler holds in its
+blob store and will relay. One is never inferred from the other. A "proof-a" pass without the
+fields, or naming other bytes, gets the full check before admission. A "proof-b" pass at another
+tip re-runs "proof-a" at that tip; anything else that does not bind (a reorg at the same height,
+other bytes under the same txid, missing fields) falls back to one combined "proofs" check, which
+must name both held digests when it carries the fields. No combinable pass before the deadline:
+evicted as a timeout. Tests: `bundler-node/tests/deferred_b.rs` (different tips, same height after
+a reorg, other proof bytes under one txid, a node without the fields).
+
+**Exact bytes.** The node checks the raw transaction (structural rules included, such as a
+transparent output without a value balance, which the proofs do not cover: flipping an empty
+`vout` byte leaves the transfer hash and both proofs valid). The record the intake logs (transfer,
+`vout`, inputs) is parsed from exactly those bytes, and the proofs are stored under the SHA-256 of
+their own bytes, so what is planned and bundled is what the node checked.
+
 **Invariant.** No bundle is offered for delivery (`candidate`, `candidates`, `relay_decision`)
 while any transfer in it lacks a passing System B verdict (`Bundler::b_pending`). Tested in
 `bundler-core/tests/deferred_b.rs`. The transfer is planned and proved meanwhile: its level-0

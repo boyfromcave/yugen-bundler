@@ -1,6 +1,6 @@
 //! The miner-facing service of the sidecar and its wallet-proof policy (decision C-32).
 
-use crate::node::{Checks, NodeRpc};
+use crate::node::{Checks, NodeRpc, PassCtx};
 use crate::rpc::RpcError;
 use crate::tx::{self, TxError};
 use bundler_core::api::{admit_reason, CoreApi};
@@ -40,6 +40,11 @@ impl<T> DepositCheck for NodeVerifiedWallet<T> {
     fn deposit_ok(&self, _: &Transfer, vin: &[DepositInput], _: &[u8]) -> bool {
         !vin.is_empty()
     }
+}
+
+/// SHA-256 of a proof (the blob key and the node's `proof_sha256`).
+fn sha256(b: &[u8]) -> B32 {
+    bundler_core::blob::blob_key(b)
 }
 
 /// The source tag of transfers wallets submitted to this bundler (`submittransfer`).
@@ -120,6 +125,10 @@ struct BJob {
     key: Key,
     /// The System B proof's digest (`proof_hash(2, ..)`): the verdict names it.
     proof_b: B32,
+    /// SHA-256 of the two proofs held (the blob keys): every pass must name these bytes.
+    sha: [B32; 2],
+    /// The System A pass this job's System B pass must combine with.
+    a_ctx: PassCtx,
     raw: Vec<u8>,
     route: &'static str,
     who: String,
@@ -531,6 +540,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         }
         let mut verify_behind = false;
         let mut b_behind = false;
+        let sha = [sha256(&leaf.submission.proofs.a), sha256(&leaf.submission.proofs.b)];
+        let mut a_ctx = None;
         // Deferred System B: a client in good standing, and room among the pending verdicts.
         let who_b = if self.defer_b.is_some() && first.is_none() { Some(cred.map(str::to_string).unwrap_or_else(|| self.client_id())) } else { None };
         let defer = match (&self.defer_b, &who_b) {
@@ -560,12 +571,15 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
                 // Cheap checks and System A now; System B behind (docs/arrival-path.md §4). A node
                 // without the split mode ran something else: then the full check, as before.
                 let l = left.flatten().unwrap_or(crate::node::CHECK_TRANSFER_TIMEOUT);
-                match self.node.check_transfer_mode_within(&raw, name, Checks::ProofA, l) {
-                    Ok((n, Some(Checks::ProofA))) => {
+                match self.node.check_transfer_bound(&raw, name, Checks::ProofA, l) {
+                    // A System A pass bound to these bytes: System B behind. Without the binding
+                    // (an older node) or for other bytes: the full check now.
+                    Ok((n, Some(Checks::ProofA), Some(c))) if c.proof_sha256[0] == Some(sha[0]) => {
                         b_behind = true;
+                        a_ctx = Some(c);
                         Ok(n)
                     }
-                    Ok((n, None | Some(Checks::Proofs))) => Ok(n),
+                    Ok((n, None | Some(Checks::Proofs), _)) => Ok(n),
                     Ok(_) => self.node.check_transfer_within(&raw, name, l.saturating_sub(started.elapsed()).max(Duration::from_millis(1))),
                     // A node that refuses the mode value itself: the full check.
                     Err(RpcError::Node(_, m)) if m.contains("checks") => self.node.check_transfer_within(&raw, name, l.saturating_sub(started.elapsed()).max(Duration::from_millis(1))),
@@ -610,7 +624,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             Ok(r) => {
                 if b_behind && matches!(r.outcome, bundler_core::Admit::Accepted { .. }) {
                     let now = Instant::now();
-                    self.db.0.lock().unwrap().push_back(BJob { key, proof_b, raw, route: name, who: who_b.unwrap_or_default(), since: now, next_try: now });
+                    self.db.0.lock().unwrap().push_back(BJob { key, proof_b, sha, a_ctx: a_ctx.expect("a bound System A pass"), raw, route: name, who: who_b.unwrap_or_default(), since: now, next_try: now });
                     self.db.1.notify_one();
                 }
                 reply(nf1, r.accepted(), admit_reason(r.outcome))
@@ -741,13 +755,12 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     fn b_check(&self, d: &DeferB, mut job: BJob) {
         let left = d.timeout.checked_sub(job.since.elapsed()).filter(|l| !l.is_zero());
         let r = match left {
-            Some(l) => self.node.check_transfer_mode_within(&job.raw, job.route, Checks::ProofB, l),
+            Some(l) => self.combined_b(&job, l),
             None => Err(RpcError::Io("deadline".into())),
         };
         // (pass, a verdict on the bytes): a timeout fails the transfer but is no verdict on its proof.
         let (pass, verdict) = match r {
-            // Only an echo of the System B mode (or of the full check) is a verdict on System B.
-            Ok((_, Some(Checks::ProofB | Checks::Proofs))) => (true, true),
+            Ok(true) => (true, true),
             Err(RpcError::Node(code, m)) if !matches!(refusal_of(code, &m), TransferRefusal::Busy | TransferRefusal::Capacity) => (false, true),
             // Busy, unreachable, or an answer that is no verdict: again until the deadline.
             _ if job.since.elapsed() < d.timeout => {
@@ -770,6 +783,39 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
             st.record_drop(job.key.0, WireDrop::BadProof);
         }
         self.api.b_verdict(&job.key.0, &job.proof_b, pass);
+    }
+
+    /// System B for a deferred job, combined with its System A pass only under the binding rule
+    /// (docs/arrival-path.md §4): both passes name the bytes held, and agree on txid, anchor height,
+    /// registry root, tip height and tip hash. A System B pass at another tip re-runs System A at
+    /// that tip; anything else that does not bind falls back to the combined "proofs" check.
+    /// `Ok(false)`: no combinable pass (a retry); a refusal is `Err(Node)`.
+    fn combined_b(&self, job: &BJob, left: Duration) -> Result<bool, RpcError> {
+        let started = Instant::now();
+        let rest = || left.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
+        let (_, echo, b) = self.node.check_transfer_bound(&job.raw, job.route, Checks::ProofB, left)?;
+        let held = |c: &PassCtx, i: usize| c.proof_sha256[i] == Some(job.sha[i]);
+        if let (Some(Checks::ProofB), Some(b)) = (echo, b.as_ref()) {
+            if held(b, 1) && b.binds(&job.a_ctx) {
+                return Ok(true);
+            }
+            if held(b, 1) && b.txid == job.a_ctx.txid {
+                // The tip moved between the passes: System A again, at the System B pass's tip.
+                if let Ok((_, Some(Checks::ProofA), Some(a))) = self.node.check_transfer_bound(&job.raw, job.route, Checks::ProofA, rest()) {
+                    if held(&a, 0) && a.binds(b) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        // Never inferred from the parts: one combined check of both proofs.
+        let (_, echo, c) = self.node.check_transfer_bound(&job.raw, job.route, Checks::Proofs, rest())?;
+        Ok(match (echo, c) {
+            (Some(Checks::Proofs), Some(c)) => held(&c, 0) && held(&c, 1),
+            // A node without the binding fields: its combined pass, as before.
+            (Some(Checks::Proofs), None) => true,
+            _ => false,
+        })
     }
 
     fn verify_loop(&self) {
