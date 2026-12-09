@@ -134,7 +134,8 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
                     return Ok(r);
                 }
                 Ok(p) => {
-                    if pool.try_submit(p).is_err() {
+                    if let Err(p) = pool.try_submit(p) {
+                        g.b.proof_not_queued(&p);
                         return Err(ApiError::new(wire::codes::BUSY, "verifier queue full; retry"));
                     }
                 }

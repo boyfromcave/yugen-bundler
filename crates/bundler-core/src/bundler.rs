@@ -1537,7 +1537,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if !t.leases.is_empty() && !speculative && !t.paired() {
                 self.stats.reassigned += 1;
             }
-            t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false });
+            t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false, verifying: None });
             (t.node, t.kind)
         };
         self.ready.remove(&tid);
@@ -2019,6 +2019,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 .map(|t| &self.tasks[t])
                 .filter(|t| t.state == TaskState::Ready && self.nodes[&t.node].depth >= self.cfg.spec_dup_min_depth)
                 .filter(|t| match t.kind {
+                    // C-33: no duplicate of a task whose proof is being verified.
+                    _ if t.leases.iter().any(|l| l.verifying.is_some() && !l.expired && !l.released) => false,
                     TaskKind::BInternal(_) => t.active() >= 1 && t.active() < max,
                     // A pair is duplicated through its Top (L2); the A task is not duplicated alone.
                     TaskKind::BTop => (1..max).contains(&self.live_desigs(t.node)),
@@ -2220,9 +2222,16 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// job a verifier thread runs; `Err` the answer now (an oversize proof is invalid at once).
     pub fn admit_proof(&mut self, now: Ms, tid: TaskId, mid: MinerId, proof: Vec<u8>) -> Result<PendingProof, WorkResult> {
         self.miner_seen(now, mid, None);
-        let (_, statement, kind, desig) = self.proof_precheck(tid, mid)?;
+        let (li, statement, kind, desig) = self.proof_precheck(tid, mid)?;
         if proof.len() as u64 > params::PROOF_BYTES_MAX {
             return Err(self.proof_invalid(now, tid, mid, desig));
+        }
+        // C-33: the copy is held while its proof is verified, so the verifier's queue and run time
+        // never expire it; the verdict ends the hold, or `verify_hold_ms` does if none comes.
+        let hold = now + self.cfg.verify_hold_ms;
+        if let Some(l) = self.tasks.get_mut(&tid).map(|t| &mut t.leases[li]).filter(|l| !l.expired && !l.released && l.verifying.is_none()) {
+            l.verifying = Some(l.deadline_ms);
+            l.deadline_ms = l.deadline_ms.max(hold);
         }
         let (auth_mode, depth) = self.tasks.get(&tid).and_then(|t| self.nodes.get(&t.node)).map_or((0, 0), |n| (n.mode, n.depth));
         Ok(PendingProof { tid, mid, kind, statement, auth_mode, depth, proof })
@@ -2233,6 +2242,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// miner no longer holds is refused as expired. A failed proof is voided: its lease is reopened
     /// (released), a pair member's pair is voided and reissued, and no payout record is kept.
     pub fn finish_proof(&mut self, now: Ms, p: PendingProof, ok: bool) -> WorkResult {
+        self.end_hold(p.tid, p.mid, false);
         let (li, stmt, kind, desig) = match self.proof_precheck(p.tid, p.mid) {
             Ok(x) => x,
             Err(r) => return r,
@@ -2246,13 +2256,32 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.proof_valid(now, p.tid, p.mid, li, kind, desig, p.proof)
     }
 
+    /// C-33: a proof admitted by [`Self::admit_proof`] never reached the verifier (its queue was
+    /// full): the copy's deadline is what it was before the hold.
+    pub fn proof_not_queued(&mut self, p: &PendingProof) {
+        self.end_hold(p.tid, p.mid, true);
+    }
+
+    fn end_hold(&mut self, tid: TaskId, mid: MinerId, restore: bool) {
+        let Some(t) = self.tasks.get_mut(&tid) else { return };
+        if let Some(l) = t.leases.iter_mut().rev().find(|l| l.miner == mid && l.verifying.is_some()) {
+            let before = l.verifying.take().unwrap();
+            if restore {
+                l.deadline_ms = before;
+            }
+        }
+    }
+
     /// Hand a proof to `pool` (C-29). `Ok(None)`: queued, the verdict comes from
     /// [`Self::apply_verdicts`]; `Ok(Some(r))`: answered now; `Err(p)`: the queue is full, nothing
     /// changed but the miner's last-seen time, and the caller retries `p` later (never blocks).
     pub fn submit_proof_queued(&mut self, now: Ms, tid: TaskId, mid: MinerId, proof: Vec<u8>, pool: &impl crate::vpool::VerdictSource) -> Result<Option<WorkResult>, PendingProof> {
         match self.admit_proof(now, tid, mid, proof) {
             Err(r) => Ok(Some(r)),
-            Ok(p) => pool.try_submit(p).map(|()| None),
+            Ok(p) => pool.try_submit(p).map(|()| None).map_err(|p| {
+                self.proof_not_queued(&p);
+                p
+            }),
         }
     }
 

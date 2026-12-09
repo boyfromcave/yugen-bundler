@@ -207,3 +207,60 @@ fn a_full_queue_hands_the_job_back_without_a_number() {
     let v = pool.wait(Duration::from_secs(5)).expect("a verdict");
     assert_eq!((got, v.job.tid, v.ok), (vec![0, 1], TaskId(3), false));
 }
+
+// Decision C-33: a copy whose proof is with the verifier is held, not expired.
+
+fn held_rig() -> (Rig, Assignment) {
+    let mut r = rig(2);
+    r.submit(0, 4, 0);
+    let all = r.b.poll(r.now);
+    let a = all.into_iter().next().unwrap();
+    (r, a)
+}
+
+#[test]
+fn a_verifier_slower_than_the_lease_does_not_reissue_or_discard() {
+    let (mut r, a) = held_rig();
+    let p = r.b.admit_proof(r.now, a.task, a.miner, testkit::prove(&a, 64)).unwrap();
+    // The verifier takes well past the copy's deadline.
+    r.now = a.deadline_ms + 60_000;
+    let out = r.b.poll(r.now);
+    assert!(!out.iter().any(|x| x.task == a.task), "no reissue or duplicate while verifying");
+    assert!(!r.b.tasks[&a.task].leases[0].expired);
+    assert!(matches!(r.b.finish_proof(r.now, p, true), WorkResult::Accepted { .. }));
+    assert_eq!(r.b.stats.tasks_done, 1);
+}
+
+#[test]
+fn an_invalid_verdict_releases_the_task_at_once() {
+    let (mut r, a) = held_rig();
+    let p = r.b.admit_proof(r.now, a.task, a.miner, testkit::prove(&a, 64)).unwrap();
+    r.now += 1_000;
+    assert_eq!(r.b.finish_proof(r.now, p, false), WorkResult::Refused(WorkRefusal::Invalid));
+    assert_eq!(r.b.stats.invalid_proofs, 1);
+    assert!(r.b.poll(r.now).iter().any(|x| x.task == a.task), "reissued before the old deadline");
+}
+
+#[test]
+fn a_verifier_that_never_answers_frees_the_task_at_the_hold() {
+    let (mut r, a) = held_rig();
+    let _p = r.b.admit_proof(r.now, a.task, a.miner, testkit::prove(&a, 64)).unwrap();
+    let hold = r.now + r.b.cfg.verify_hold_ms;
+    r.now = hold - 1;
+    let _ = r.b.poll(r.now);
+    assert!(!r.b.tasks[&a.task].leases[0].expired);
+    r.now = hold;
+    let _ = r.b.poll(r.now);
+    assert!(r.b.tasks[&a.task].leases[0].expired, "the copy runs out at the hold");
+    assert!(r.b.tasks[&a.task].active() == 0 || r.b.tasks[&a.task].leases.len() > 1, "free for reissue");
+}
+
+#[test]
+fn a_proof_handed_back_by_a_full_queue_keeps_its_old_deadline() {
+    let (mut r, a) = held_rig();
+    let p = r.b.admit_proof(r.now, a.task, a.miner, testkit::prove(&a, 64)).unwrap();
+    r.b.proof_not_queued(&p);
+    r.now = a.deadline_ms;
+    let _ = r.b.poll(r.now);
+    assert!(r.b.tasks[&a.task].leases[0].expired, "expired at the copy's own deadline");
+}

@@ -64,6 +64,9 @@ pub struct Config {
     pub lease_growth_max: u8,
     /// Assumed hand-off after a verified output, for the remaining-chain order only.
     pub handoff_ms: Ms,
+    /// Decision C-33: a copy whose proof is handed to the verifier keeps its lease for at most this
+    /// long from the hand-off (the API's `verify_wait`); the verdict, not the clock, ends it sooner.
+    pub verify_hold_ms: Ms,
     /// D-5: speculative duplicates only for nodes at this depth or above (0 = sub-bundles)...
     pub spec_dup_min_depth: u8,
     /// ...and at most this many extra copies of a task (0 turns duplicates off).
@@ -146,6 +149,7 @@ impl Default for Config {
             predicted: TaskTimes { a_ms: 850, b_internal_ms: 2400, b_top_ms: 2400 },
             lease_growth_max: 6,
             handoff_ms: 500,
+            verify_hold_ms: 900_000,
             spec_dup_min_depth: 3,
             spec_dup_copies: 1,
             miner_fresh_ms: 5_000,
