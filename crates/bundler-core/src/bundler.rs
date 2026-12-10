@@ -2613,7 +2613,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if out.len() >= max {
                 break;
             }
-            if let Some(a) = self.try_early_a_for(now, id, Some(mid)) {
+            // Not bounded by its slots (one A for each node whose Internals it holds, so the A is
+            // proved beside them), but its lease covers what waits ahead of it on the card.
+            if let Some(mut a) = self.try_early_a_for(now, id, Some(mid)) {
+                self.extend_prepared(&mut a);
                 out.push(a);
             }
         }

@@ -16,7 +16,9 @@ start now:
 - **Ahead.** Beyond its slots it is announced at most `prepared_max` (2) tasks, so its next task is
   fetched while the current one proves. Each such lease also covers one predicted proof time for each
   task ahead of it beyond the slots, counted over all systems or over the task's own system,
-  whichever is more (`Miner::waiting`); an early Top issued into a held slot is extended the same way.
+  whichever is more (`Miner::waiting`); an early Top issued into a held slot, and an early A a
+  pulling prover takes for a node whose Internals it holds (not bounded by its slots), are extended
+  the same way.
 - **The rest waits in the bundler**, in the dispatch order, where any prover with a free slot takes
   it. A task re-queued by an expiry, a silence release or a refusal is taken by the first free
   prover, not by one with a backlog.

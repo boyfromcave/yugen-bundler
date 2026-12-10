@@ -185,7 +185,8 @@ fn a_vanished_cards_tasks_are_leased_again_within_the_silence_deadline_and_one_l
             // Its next copy, to another prover, if the task still needed one.
             let next = t.leases.iter().find(|l| l.miner != gone_mid && l.issued_ms > *last);
             if let Some(l) = next {
-                assert!(l.issued_ms <= last + silence + 1 + lease_max, "{tid:?} leased again at {} (last heard {last})", l.issued_ms);
+                // Plus one poll interval of the live card (500 ms): it is leased on its next call.
+                assert!(l.issued_ms <= last + silence + 1 + lease_max + 500, "{tid:?} leased again at {} (last heard {last})", l.issued_ms);
             } else {
                 assert!(t.leases.iter().all(|l| l.miner == gone_mid || l.issued_ms <= *last) && matches!(t.state, node::TaskState::Done | node::TaskState::Cancelled), "{tid:?} {:?}", t.state);
             }
@@ -222,7 +223,7 @@ fn a_copy_leased_again_to_the_same_prover_has_an_id_of_its_own() {
 #[test]
 fn a_prover_whose_leases_ran_out_is_leased_again_once_the_tasks_are_done_elsewhere() {
     static NOW: AtomicU64 = AtomicU64::new(1_000);
-    let api = api_with(64, || NOW.load(Ordering::SeqCst));
+    let api = api_with(256, || NOW.load(Ordering::SeqCst));
     let slow = wire::TemplateRequest { payout: Bytes(testkit::script(1)), max_tasks: Some(8), ..Default::default() };
     let held = api.bundle_template(&slow).unwrap().tasks;
     assert!(!held.is_empty());
@@ -237,9 +238,9 @@ fn a_prover_whose_leases_ran_out_is_leased_again_once_the_tasks_are_done_elsewhe
         let proof = MockVerifier::task_proof(task_kind(t), &t.statement.digest.0, 70);
         api.submit_work(wire::SubmitWork { task_id: t.task_id.clone(), proof: Some(Bytes(proof)), proof_url: None, proof_sha256: None, latency: None }).unwrap();
     }
+    assert!(api.with(|b, _| b.ready_tasks()) > 0, "work is left for the slow prover");
+    let busy = api.with(|b, _| b.miners.values().find(|m| m.info.payout == testkit::script(1)).map(|m| m.busy.len()).unwrap());
+    assert_eq!(busy, 0, "the slots of its expired copies are free once the tasks are done");
     let again = api.bundle_template(&slow).unwrap().tasks;
     assert!(!again.is_empty(), "the slow prover is leased work again");
-    let busy = api.with(|b, _| b.miners.values().find(|m| m.info.payout == testkit::script(1)).map(|m| m.busy.len()).unwrap());
-    let (s, _, _) = Config::default().undeclared_slots;
-    assert!(busy <= s as usize + Config::default().prepared_max as usize);
 }
