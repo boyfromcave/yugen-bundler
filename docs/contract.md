@@ -306,9 +306,12 @@ registered with every limit at 255.
 **Joining and leaving (autoscaling).** A miner joins with its first `getbundletemplate` and may
 change its registration on any later call. It leaves with `leavebundlework "payout"` (reply `true`
 if it was registered): every lease it holds is released at once, the tasks go to other miners, and
-its later proofs are refused. A miner that stops answering keeps its leases until they run out
-(C-27 sizes them); each expiry is a `expired` notice, the task goes out again (C-23 grows the next
-lease), and a push miner not seen for `miner_gone_ms` (30 s) is offered no new task. No other step
+its later proofs are refused. A miner that stops answering loses every lease it holds at once when
+it has not been heard from for `miner_silence_ms` (20 s; prover liveness, docs/task-protocol.md
+§3.7): each is an `expired` notice, the task goes out again, and the release does not grow the next
+lease. A lease that runs out on its own clock first (C-27 sizes it) is an `expired` notice too and
+does grow the next one (C-23). A push miner not seen for `miner_gone_ms` (30 s) is offered no new
+task. No other step
 waits for a miner, so a bundle completes as long as some miner proves (simulated: `bundler-sim` test
 `miners_join_and_leave_mid_bundle_and_the_bundle_completes`).
 

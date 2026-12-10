@@ -634,6 +634,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
 
     fn wait_tasks(&self, id: &str, timeout: Duration) -> bool {
         let g = self.inner.lock().unwrap();
+        // Prover liveness: a long-poll is held at most a third of `miner_silence_ms`, so a live prover
+        // waiting in one is heard from well within the deadline (an early empty reply with the same
+        // `longpollid` is the protocol's own "nothing changed": the prover polls again).
+        let silence = g.b.cfg.miner_silence_ms;
+        let timeout = if silence > 0 { timeout.min(Duration::from_millis(silence / 3)) } else { timeout };
         let (g, _) = self.changed.wait_timeout_while(g, timeout, |i| i.b.jobs_seq().to_string() == id).unwrap();
         g.b.jobs_seq().to_string() != id
     }
@@ -673,6 +678,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
         let mut g = self.inner.lock().unwrap();
         g.route_notices();
         let Some(mid) = g.by_script.get(&payout.0).copied() else { return Ok(wire::BundleNotices { notices: vec![] }) };
+        // Prover liveness: a prover reading its notices is heard from (oboro reads them every 0.5 s).
+        let now = (self.clock)();
+        g.b.miner_seen(now, mid, None);
         let notices = g.notices.get(&mid).map_or(vec![], |(_, q)| q.iter().filter(|n| n.seq > after).cloned().collect());
         Ok(wire::BundleNotices { notices })
     }
@@ -689,8 +697,11 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
     }
 
     fn bundle_inputs(&self, task_id: &str) -> Result<wire::BundleInputs, ApiError> {
-        let Some((tid, _)) = Self::parse_id(task_id) else { return Err(ApiError::new(wire::codes::INVALID_PARAMS, "no such task")) };
-        let g = self.inner.lock().unwrap();
+        let Some((tid, mid)) = Self::parse_id(task_id) else { return Err(ApiError::new(wire::codes::INVALID_PARAMS, "no such task")) };
+        let mut g = self.inner.lock().unwrap();
+        // Prover liveness: fetching a task's inputs is hearing from the prover the task id names.
+        let now = (self.clock)();
+        g.b.miner_seen(now, mid, None);
         if !g.b.tasks.contains_key(&tid) || !g.b.nodes.get(&g.b.tasks[&tid].node).is_some_and(|n| !matches!(n.state, NodeState::Dead(_))) {
             return Err(ApiError::new(wire::codes::INVALID_PARAMS, "no such task"));
         }

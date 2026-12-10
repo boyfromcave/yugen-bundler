@@ -310,3 +310,151 @@ fn the_verifier_is_given_the_nodes_auth_mode() {
         }
     }
 }
+
+// ------------------------------------------------------------- prover liveness
+
+/// Card-sized tasks: a 40 s proof under a lease of 1.5 x 60 s, longer than the 20 s silence deadline.
+fn slow_rig(miners: u32) -> Rig {
+    let mut cfg = Config::one_shot();
+    cfg.predicted = TaskTimes { a_ms: 60_000, b_internal_ms: 60_000, b_top_ms: 60_000 };
+    let mut r = rig_with(cfg, miners);
+    r.a_ms = 40_000;
+    r.b_ms = 40_000;
+    r
+}
+
+/// The live copies miner `m` holds: (task, lease index).
+fn held_by(r: &Rig, m: MinerId) -> Vec<(TaskId, usize)> {
+    r.b.tasks.values().flat_map(|t| t.leases.iter().enumerate().filter(|(_, l)| l.miner == m && !l.expired && !l.released).map(move |(i, _)| (t.id, i))).collect()
+}
+
+#[test]
+fn a_vanished_prover_loses_every_lease_at_the_silence_deadline_without_doubling() {
+    // Spare provers: a re-queued task is leased again at once.
+    let mut r = slow_rig(20);
+    let gone = MinerId(0);
+    r.vanished = vec![gone];
+    let ts = r.submit(0, 16, 0);
+    let t0 = r.now;
+    r.run_until(t0 + r.b.cfg.miner_silence_ms - 1_000);
+    let held = held_by(&r, gone);
+    assert!(!held.is_empty(), "the vanished prover took work");
+    let lease_ms: Vec<Ms> = held.iter().map(|(t, i)| { let l = &r.b.tasks[t].leases[*i]; l.deadline_ms - l.issued_ms }).collect();
+    assert!(r.b.tasks[&held[0].0].leases[held[0].1].deadline_ms > t0 + 60_000, "the lease alone would hold the task past a minute");
+    r.run_until(t0 + r.b.cfg.miner_silence_ms + 2);
+    assert!(r.b.miners[&gone].gone);
+    assert_eq!(r.b.stats.miners_gone, 1);
+    assert_eq!(r.b.stats.leases_released_silent, held.len() as u64);
+    assert_eq!(r.b.stats.leases_expired, 0, "released for silence, not expired");
+    let told = r.b.drain_notices().into_iter().filter(|n| n.miner == gone && n.kind == bundler_core::bundler::NoticeKind::Expired).count();
+    assert_eq!(told, held.len(), "each released lease is noticed to its prover as expired");
+    for ((t, i), was) in held.iter().zip(&lease_ms) {
+        let task = &r.b.tasks[t];
+        let l = &task.leases[*i];
+        assert!(l.released && l.expired && !l.timed_out, "{l:?}");
+        // Re-queued and leased again at once, to another prover, with a lease that did not double.
+        let again = task.leases.iter().skip(i + 1).find(|l| !l.released).unwrap_or_else(|| panic!("task {t:?} re-issued"));
+        assert_ne!(again.miner, gone);
+        if !task.paired() {
+            assert_eq!(again.deadline_ms - again.issued_ms, *was, "no doubling for a vanished prover");
+        }
+    }
+    r.run_until(t0 + 900_000);
+    assert!(r.b.candidate().is_some_and(|c| c.transfers as usize == ts.len()));
+    assert!(r.b.miners[&gone].gone, "never heard from again");
+}
+
+#[test]
+fn a_prover_that_comes_back_is_paid_for_a_first_late_proof_once_and_takes_new_work() {
+    let mut r = slow_rig(20);
+    let back = MinerId(0);
+    r.vanished = vec![back];
+    let ts = r.submit(0, 16, 0);
+    let t0 = r.now;
+    r.run_until(t0 + r.b.cfg.miner_silence_ms - 1_000);
+    let mine: Vec<Assignment> = r.issued.iter().filter(|a| a.miner == back).cloned().collect();
+    let internal = mine.iter().find(|a| matches!(a.kind, TaskKind::BInternal(_))).expect("an Internal copy").clone();
+    r.run_until(t0 + r.b.cfg.miner_silence_ms + 2);
+    assert!(r.b.miners[&back].gone);
+    // Its Internal proof arrives after the release and before the re-issued copy's: it verifies
+    // first, so it counts (D-4), once.
+    r.now += 1;
+    let late = r.b.stats.late_accepted;
+    assert!(ok(r.b.submit_proof(r.now, internal.task, back, testkit::prove(&internal, 64))));
+    assert_eq!(r.b.stats.late_accepted, late + 1);
+    assert!(!r.b.miners[&back].gone, "heard from again");
+    let t = &r.b.tasks[&internal.task];
+    assert_eq!((t.state, t.done_by), (bundler_core::node::TaskState::Done, Some(back)));
+    let h = match internal.kind { TaskKind::BInternal(h) => h as usize & 1, _ => unreachable!() };
+    assert_eq!(r.b.nodes[&internal.node].recs.i[h], testkit::script(0), "its record is the node's: paid once");
+    // The re-issued copy's proof is a duplicate: no second payout.
+    let other = r.issued.iter().rev().find(|a| a.task == internal.task && a.miner != back).expect("re-issued").clone();
+    r.flight.retain(|(_, a)| a.task != internal.task);
+    assert_eq!(r.b.submit_proof(r.now, other.task, other.miner, testkit::prove(&other, 64)), WorkResult::Refused(bundler_core::bundler::WorkRefusal::Duplicate));
+    // A pair member it held was voided with its pair: refused as after an expiry.
+    if let Some(p) = mine.iter().find(|a| a.desig.is_some()) {
+        assert_eq!(r.b.submit_proof(r.now, p.task, back, testkit::prove(p, 64)), WorkResult::Refused(bundler_core::bundler::WorkRefusal::Expired));
+    }
+    // Back for good: it is offered work again. The others leave, so the bundle is finished by it
+    // alone (a prover that missed is otherwise placed after those that did not).
+    r.vanished.clear();
+    for i in 1..20 {
+        r.b.remove_miner(MinerId(i));
+    }
+    r.flight.retain(|(_, a)| a.miner == back);
+    let since = r.issued.len();
+    r.run_until(t0 + 900_000);
+    assert!(r.issued[since..].iter().any(|a| a.miner == back), "a returning prover takes new work");
+    assert!(r.b.candidate().is_some_and(|c| c.transfers as usize == ts.len()));
+}
+
+#[test]
+fn a_prover_that_calls_but_never_proves_still_loses_its_leases_at_their_deadline() {
+    // The abuse case: calling keeps a prover from being declared gone, never a lease alive.
+    let mut r = slow_rig(4);
+    let idle = MinerId(0);
+    r.silent = vec![idle];
+    let ts = r.submit(0, 16, 0);
+    let t0 = r.now;
+    r.run_until(t0 + 1_000);
+    let held = held_by(&r, idle);
+    assert!(!held.is_empty());
+    let end = held.iter().map(|(t, i)| r.b.tasks[t].leases[*i].deadline_ms).max().unwrap();
+    r.run_until(end + 1);
+    assert!(!r.b.miners[&idle].gone);
+    assert_eq!(r.b.stats.leases_released_silent, 0);
+    for (t, i) in &held {
+        let task = &r.b.tasks[t];
+        let l = &task.leases[*i];
+        assert!(l.expired && l.timed_out, "expired on its own clock: {l:?}");
+    }
+    r.run_until(t0 + 1_800_000);
+    assert!(r.b.candidate().is_some_and(|c| c.transfers as usize == ts.len()));
+    // A genuine timeout of a live prover still doubles the next copy's lease (C-23).
+    let mut checked = 0;
+    for (t, i) in held.iter().filter(|(t, _)| !r.b.tasks[t].paired()) {
+        let task = &r.b.tasks[t];
+        let (l, again) = (&task.leases[*i], &task.leases[i + 1]);
+        assert!(again.deadline_ms - again.issued_ms >= 2 * (l.deadline_ms - l.issued_ms) - r.b.cfg.handoff_ms, "{again:?} vs {l:?}");
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn a_long_poll_is_held_a_third_of_the_silence_deadline_and_reading_notices_is_heard() {
+    let mut b = Bundler::new(Config { miner_silence_ms: 300, ..Config::one_shot() }, MockVerifier);
+    testkit::seed_chain(&mut b, TIP);
+    let api = CoreApi::new(b);
+    let payout = Bytes(testkit::script(3));
+    let t = api.bundle_template(&wire::TemplateRequest { payout: payout.clone(), ..Default::default() }).unwrap();
+    let start = std::time::Instant::now();
+    assert!(!api.wait_tasks(&t.longpollid, std::time::Duration::from_secs(60)));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "held {:?}", start.elapsed());
+    let mid = api.with(|b, _| { let m = b.miners.values_mut().find(|m| m.info.payout == payout.0).unwrap(); m.last_seen_ms = 0; m.gone = true; m.info.id });
+    api.notices(&payout, 0).unwrap();
+    api.with(|b, now| {
+        let m = &b.miners[&mid];
+        assert!(!m.gone && m.last_seen_ms + 1_000 >= now);
+    });
+}
