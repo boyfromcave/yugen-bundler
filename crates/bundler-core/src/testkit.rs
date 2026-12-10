@@ -92,8 +92,11 @@ pub struct Rig {
     pub flight: Vec<(Ms, Assignment)>,
     pub a_ms: Ms,
     pub b_ms: Ms,
-    /// Miners that take a task and never return it.
+    /// Miners that take a task and never return it (they keep calling: their leases run out on
+    /// their own clock).
     pub silent: Vec<MinerId>,
+    /// Miners that take a task and are never heard from again (no proof, no call).
+    pub vanished: Vec<MinerId>,
     /// Every assignment ever issued.
     pub issued: Vec<Assignment>,
     pub proof_len: usize,
@@ -101,7 +104,7 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(b: Bundler<MockVerifier>, miners: u32) -> Rig {
-        let mut r = Rig { b, now: 1_000, flight: vec![], a_ms: 850, b_ms: 2_000, silent: vec![], issued: vec![], proof_len: 64 };
+        let mut r = Rig { b, now: 1_000, flight: vec![], a_ms: 850, b_ms: 2_000, silent: vec![], vanished: vec![], issued: vec![], proof_len: 64 };
         for i in 0..miners {
             assert!(r.b.register_miner(r.now, miner(i)));
         }
@@ -112,7 +115,7 @@ impl Rig {
         for a in self.b.poll(self.now) {
             let d = if a.kind == TaskKind::A { self.a_ms } else { self.b_ms };
             self.issued.push(a.clone());
-            if !self.silent.contains(&a.miner) {
+            if !self.silent.contains(&a.miner) && !self.vanished.contains(&a.miner) {
                 self.flight.push((self.now + d, a));
             }
         }
@@ -121,11 +124,13 @@ impl Rig {
     /// Runs the clock to `until`, returning proofs as they finish and polling at every event and timer.
     pub fn run_until(&mut self, until: Ms) {
         loop {
-            self.poll();
-            let live: Vec<MinerId> = self.b.miners.keys().copied().collect();
+            // Every miner but a vanished one is in touch all the time (a prover reads its notices
+            // every half second): heard from now, before the timers run.
+            let live: Vec<MinerId> = self.b.miners.keys().copied().filter(|m| !self.vanished.contains(m)).collect();
             for m in live {
                 self.b.miner_seen(self.now, m, None);
             }
+            self.poll();
             let next_done = self.flight.iter().map(|f| f.0).min();
             let next = [next_done, self.b.next_timer(self.now)].into_iter().flatten().min();
             match next {

@@ -1021,8 +1021,12 @@ fn slow_lone_pull_miner_needs_predicted_times() {
         }
         let tops = r.b.pull(r.now, MinerId(5), 16, &|_, _| true);
         let top = tops.iter().find(|a| a.kind == TaskKind::BTop).expect("a Top").clone();
-        r.now += 100_000;
-        r.b.poll(r.now);
+        // 100 s of proving; the prover reads its notices meanwhile (prover liveness: it is not silent).
+        for _ in 0..10 {
+            r.now += 10_000;
+            r.b.miner_seen(r.now, MinerId(5), None);
+            r.b.poll(r.now);
+        }
         vec![r.b.submit_proof(r.now, top.task, top.miner, testkit::prove(&top, 64))]
     }
     assert!(matches!(run(None)[0], WorkResult::Refused(_)), "card-sized leases expire on a laptop");

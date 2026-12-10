@@ -56,6 +56,11 @@ pub struct Params {
     pub scale: Vec<(f64, usize)>,
     /// Every `silent_every`-th leaving miner goes silent, the others deregister (0: none silent).
     pub silent_every: u64,
+    /// Every miner still answering is heard from this often (a prover reads its notices every
+    /// 0.5 s, or waits in a long-poll the bundler answers within a third of its silence deadline):
+    /// the prover liveness rule (`Config::miner_silence_ms`) sees a silent miner only. 0: miners
+    /// are heard from only when they return a proof.
+    pub heartbeat_s: f64,
     /// Burst mode: done when every transfer is under a proven root, one root or several (a burst
     /// above one bundle's 4,096 transfers at `BUNDLE_DEPTH_MAX` 5), not only one candidate.
     pub done_when_rooted: bool,
@@ -63,7 +68,7 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { seed: 1, pools: 1, miners: 80, slots: 1, slots_a: None, slots_b: None, rate: 20.0, class_mix: [0.7, 0.15, 0.1, 0.05], duration_s: 1800.0, block_mean_s: 75.0, handoff_s: 0.5, ptx_latency_s: 0.2, root_latency_s: 2.0, b_factor: 1.0, cfg: Config::default(), burst: None, rtt_ms: (0, 0), payees: None, fresh_payees: false, drop_rate: 0.0, top_first: std::env::var("SIM_TOP_FIRST").is_ok(), scale: vec![], silent_every: 2, done_when_rooted: false }
+        Params { seed: 1, pools: 1, miners: 80, slots: 1, slots_a: None, slots_b: None, rate: 20.0, class_mix: [0.7, 0.15, 0.1, 0.05], duration_s: 1800.0, block_mean_s: 75.0, handoff_s: 0.5, ptx_latency_s: 0.2, root_latency_s: 2.0, b_factor: 1.0, cfg: Config::default(), burst: None, rtt_ms: (0, 0), payees: None, fresh_payees: false, drop_rate: 0.0, top_first: std::env::var("SIM_TOP_FIRST").is_ok(), scale: vec![], silent_every: 2, heartbeat_s: 0.5, done_when_rooted: false }
     }
 }
 
@@ -125,6 +130,8 @@ enum Ev {
     Root { pool: usize, root: Arc<Candidate> },
     Timer { pool: usize },
     Scale { miners: usize },
+    /// The miners of the pool that still answer are heard from (`Params::heartbeat_s`).
+    Heartbeat { pool: usize },
 }
 
 struct Tx {
@@ -442,6 +449,11 @@ impl<'a> Sim<'a> {
         for (t, n) in self.p.scale.clone() {
             self.at(ms(t), Ev::Scale { miners: n });
         }
+        if self.p.heartbeat_s > 0.0 {
+            for pool in 0..self.p.pools {
+                self.at(ms(self.p.heartbeat_s), Ev::Heartbeat { pool });
+            }
+        }
         while let Some((Reverse(t), Reverse(seq))) = self.heap.pop() {
             if t > end {
                 break;
@@ -499,6 +511,12 @@ impl<'a> Sim<'a> {
                 Ev::Timer { pool } => {
                     self.pools[pool].timer = None;
                     self.after(pool);
+                }
+                Ev::Heartbeat { pool } => {
+                    for id in self.active[pool].clone() {
+                        self.pools[pool].b.miner_seen(self.now, id, None);
+                    }
+                    self.at(self.now + ms(self.p.heartbeat_s).max(1), Ev::Heartbeat { pool });
                 }
             }
         }
@@ -564,6 +582,8 @@ impl<'a> Sim<'a> {
             s.speculative_issued += x.speculative_issued;
             s.reassigned += x.reassigned;
             s.leases_expired += x.leases_expired;
+            s.miners_gone += x.miners_gone;
+            s.leases_released_silent += x.leases_released_silent;
             s.tasks_done += x.tasks_done;
             s.tasks_done_unpaid_on_chain += x.tasks_done_unpaid_on_chain;
             s.tasks_lost_to_overlap += x.tasks_lost_to_overlap;
@@ -637,6 +657,7 @@ pub fn burst_report_card(samples: &Samples, n: usize, workers: usize, handoff_s:
     cfg.lease_growth_max = policy.lease_growth_max;
     cfg.pair_lease_both = policy.pair_lease_both;
     cfg.lease_kind_floor = policy.lease_kind_floor;
+    cfg.miner_silence_ms = policy.miner_silence_ms;
     cfg.spec_dup_copies = 0; // a burst issues every task once
     let p = Params { seed, miners: workers, slots: card.slots, slots_a: card.slots_a, slots_b: card.slots_b, handoff_s, b_factor, cfg, burst: Some(n), duration_s: 3600.0, ..Params::default() };
     Sim::new(p, samples).run()
@@ -672,6 +693,12 @@ pub fn workers_needed_card(samples: &Samples, n: usize, handoff_s: f64, b_factor
 /// of [`burst_report`]. Above 4,096 transfers (one root at `BUNDLE_DEPTH_MAX` 5) the burst is done
 /// when every transfer is under a proven root (`roots` in the report).
 pub fn autoscale_report(samples: &Samples, n: usize, scale: &[(f64, usize)], silent_every: u64, seed: u64, policy: &Config) -> Report {
+    autoscale_report_card(samples, n, scale, silent_every, seed, policy, Card::default())
+}
+
+/// [`autoscale_report`] on workers with the slots of `card`, and the prover liveness deadline of
+/// `policy` (`miner_silence_ms`, 0 = off).
+pub fn autoscale_report_card(samples: &Samples, n: usize, scale: &[(f64, usize)], silent_every: u64, seed: u64, policy: &Config, card: Card) -> Report {
     let mut cfg = Config::one_shot();
     cfg.early_a = policy.early_a;
     cfg.early_a_hold = policy.early_a_hold;
@@ -680,10 +707,11 @@ pub fn autoscale_report(samples: &Samples, n: usize, scale: &[(f64, usize)], sil
     cfg.lease_growth_max = policy.lease_growth_max;
     cfg.pair_lease_both = policy.pair_lease_both;
     cfg.lease_kind_floor = policy.lease_kind_floor;
+    cfg.miner_silence_ms = policy.miner_silence_ms;
     cfg.spec_dup_copies = 0;
     cfg.max_bundle_transfers = cfg.max_bundle_transfers.max(n);
     let start = scale.first().filter(|x| x.0 == 0.0).map_or(1, |x| x.1);
     let rest: Vec<(f64, usize)> = scale.iter().copied().filter(|x| x.0 > 0.0).collect();
-    let p = Params { seed, miners: start, handoff_s: 0.5, cfg, burst: Some(n), duration_s: 14_400.0, scale: rest, silent_every, done_when_rooted: n > 4096, ..Params::default() };
+    let p = Params { seed, miners: start, slots: card.slots, slots_a: card.slots_a, slots_b: card.slots_b, handoff_s: 0.5, cfg, burst: Some(n), duration_s: 14_400.0, scale: rest, silent_every, done_when_rooted: n > 4096, ..Params::default() };
     Sim::new(p, samples).run()
 }

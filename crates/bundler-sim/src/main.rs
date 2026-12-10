@@ -4,8 +4,8 @@
 //! - `needed n=1500 handoff=0.5 factor=1 target=60 runs=20`: the fewest workers under the target.
 //! - every mode: `predict=samples|default` (leases from the samples' means, the default), `lease_growth=6`,
 //!   `slots=1 slots_a= slots_b=` (a worker's tasks in flight, and the most of each proof system),
-//!   `pair_lease=1` (C-24); `lease_floor=1` (C-27); env `SIM_TOP_FIRST=1`: a one-slot miner holding a pair proves the Top first.
-//! - `gen-samples profile=fast-a|slow-a|a2-b1 seed=1`: print a synthetic samples file (data/).
+//!   `pair_lease=1` (C-24); `lease_floor=1` (C-27); `silence=30` (prover liveness, seconds; 0 = off); env `SIM_TOP_FIRST=1`: a one-slot miner holding a pair proves the Top first.
+//! - `gen-samples profile=fast-a|slow-a|a2-b1|card-b8 seed=1`: print a synthetic samples file (data/).
 //! - `stats n=1500 workers=87 runs=1`: one burst a seed with the bundler's counters.
 //! - `dispatch n=220 provers=4 kill=30 orders=leaf,merge,captree,deadline seeds=1..5` (or `rate=20 secs=750`):
 //!   the dispatch-order study (`docs/dispatch-order.md`, `src/dispatch.rs`), fast-testnet task times.
@@ -22,7 +22,7 @@ fn main() {
     if mode == "gen-samples" {
         // The synthetic records of data/ (`gen-samples profile=fast-a seed=1 > data/synthetic-fast-a.samples`).
         let name = kv.get("profile").map_or("fast-a", |v| v.as_str());
-        let p = PROFILES.iter().find(|p| p.name == name).expect("profile: fast-a, slow-a or a2-b1");
+        let p = PROFILES.iter().find(|p| p.name == name).expect("profile: fast-a, slow-a, a2-b1 or card-b8");
         print!("{}", synthetic(p, kv.get("seed").map_or(1, |v| v.parse().expect("seed"))));
         return;
     }
@@ -43,11 +43,19 @@ fn main() {
     if from_samples {
         policy.predicted = samples.predicted(factor);
     }
+    // A deployment's own predictions (`--predict-*-ms` of yugen-bundlerd), in seconds: predict_a=,
+    // predict_bi=, predict_bt= override the chosen ones (leases are 1.5x these, C-27).
+    if let Some(x) = kv.get("predict_a") { policy.predicted.a_ms = (x.parse::<f64>().expect("predict_a") * 1000.0) as u64; }
+    if let Some(x) = kv.get("predict_bi") { policy.predicted.b_internal_ms = (x.parse::<f64>().expect("predict_bi") * 1000.0) as u64; }
+    if let Some(x) = kv.get("predict_bt") { policy.predicted.b_top_ms = (x.parse::<f64>().expect("predict_bt") * 1000.0) as u64; }
     policy.lease_growth_max = f("lease_growth", policy.lease_growth_max as f64) as u8;
     // C-24 (pair_lease=1, the default): both leases of a one-prover pair cover both members.
     policy.pair_lease_both = f("pair_lease", 1.0) != 0.0;
     // C-27 (lease_floor=1, the default): a lease is at least 1.5x the kind's prediction.
     policy.lease_kind_floor = f("lease_floor", 1.0) != 0.0;
+    // Prover liveness: silence=30 (seconds, the default) releases a silent miner's leases at once;
+    // silence=0 leaves them to expire.
+    policy.miner_silence_ms = (f("silence", policy.miner_silence_ms as f64 / 1000.0) * 1000.0) as u64;
     // A worker's slots: slots= tasks in flight, slots_a= / slots_b= the most of each system among them.
     let card = Card { slots: f("slots", 1.0) as u8, slots_a: kv.get("slots_a").map(|v| v.parse().expect("slots_a")), slots_b: kv.get("slots_b").map(|v| v.parse().expect("slots_b")) };
     let cardtxt = format!("slots={} slots_a={} slots_b={}", card.slots, card.slots_a.map_or("-".into(), |x| x.to_string()), card.slots_b.map_or("-".into(), |x| x.to_string()));
@@ -65,9 +73,9 @@ fn main() {
             for n in kv.get("n").map_or("1500", |s| s.as_str()).split(',') {
                 let n: usize = n.parse().expect("n");
                 for s in seed0..seed0 + runs {
-                    let r = autoscale_report(&samples, n, &scale, silent, s, &policy);
+                    let r = autoscale_report_card(&samples, n, &scale, silent, s, &policy, card);
                     let st2 = &r.stats;
-                    println!("simulated autoscale n={n} scale={st} silent_every={silent} seed={s} wall_s={} expired_leases={} joined={} left={} silent={} copies_issued={} reassigned={} void_copies={} depth={} roots={}", r.burst_wall_s.map_or("none".into(), |w| format!("{w:.1}")), st2.leases_expired, r.miners_joined, r.miners_left, r.miners_silent, st2.copies_issued, st2.reassigned, st2.void_copies, r.max_depth, r.roots);
+                    println!("simulated autoscale n={n} scale={st} silent_every={silent} {cardtxt} silence_s={} seed={s} wall_s={} expired_leases={} released_silent={} miners_gone={} joined={} left={} silent={} copies_issued={} reassigned={} void_copies={} depth={} roots={}", policy.miner_silence_ms as f64 / 1000.0, r.burst_wall_s.map_or("none".into(), |w| format!("{w:.1}")), st2.leases_expired, st2.leases_released_silent, st2.miners_gone, r.miners_joined, r.miners_left, r.miners_silent, st2.copies_issued, st2.reassigned, st2.void_copies, r.max_depth, r.roots);
                 }
             }
         }

@@ -237,6 +237,9 @@ pub struct Miner {
     pub missed: u32,
     pub done: u64,
     pub invalid: u32,
+    /// Silent past `Config::miner_silence_ms` while holding leases: its leases were released and it
+    /// gets no task until it is heard from again (any exchange clears this).
+    pub gone: bool,
 }
 
 impl Miner {

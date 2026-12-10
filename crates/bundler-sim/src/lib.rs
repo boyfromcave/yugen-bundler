@@ -6,4 +6,4 @@ pub mod samples;
 pub mod sim;
 
 pub use samples::{synthetic, Profile, Rng, Samples, PROFILES, SYNTHETIC_DEFAULT};
-pub use sim::{burst, burst_cfg, burst_report, burst_with, workers_needed, workers_needed_cfg, Params, Report, Sim, burst_report_card, workers_needed_card, Card, autoscale_report};
+pub use sim::{burst, burst_cfg, burst_report, burst_with, workers_needed, workers_needed_cfg, Params, Report, Sim, burst_report_card, workers_needed_card, Card, autoscale_report, autoscale_report_card};

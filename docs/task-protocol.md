@@ -102,7 +102,7 @@ Leases ready tasks to the prover known by `payout`, and registers or updates it.
 | `payout` | hex | the payout script the bundler writes into each task's record: empty (unclaimed), P2SH, P2PKH or `TX_PQPKH` (specification §15.2); else `-41` |
 | `kinds` | array or null | any of `a_job`, `b_internal`, `b_top` (other strings: `-32602`) |
 | `max_level` | 0..5 or null | the deepest tree level to accept |
-| `options.longpollid` | string | if equal to the current id, the call is held until the ready set changes or `LONGPOLL_MAX_MS` pass |
+| `options.longpollid` | string | if equal to the current id, the call is held until the ready set changes or `LONGPOLL_MAX_MS` pass; a bundler with prover liveness on (section 3.7) holds it at most a third of its silence deadline and then answers with no task and the same id |
 | `options.max_tasks` | integer | tasks to lease in this reply (default 1) |
 | `options.system_a`, `options.system_b` | bool | which proof systems the prover proves (default both) |
 | `options.slots`, `slots_a`, `slots_b` | 1..255 | tasks in flight at once, and at most this many of each system (default 255: no limit) |
@@ -175,12 +175,53 @@ The notices for the prover known by `payout` with `seq > after` (default 0), old
 
 Deregisters the prover: every lease it holds is released at once and its later proofs are refused.
 Reply `true`, or `false` if it was not registered. A prover that stops answering without leaving
-keeps its leases until they run out.
+loses its leases at its silence deadline (section 3.7), or when they run out if that comes first.
 
 ### 3.6 Notification `bundlejobs`
 
 Raised (ZMQ, as `hashblock`) when ready tasks appear: `BundleJobsNotice` `{"seq", "longpollid",
 "ready", "critical"}`. A prover MAY long-poll `getbundletemplate` instead.
+
+### 3.7 Prover liveness
+
+**Requirement: while a prover holds leases, it makes some call that names it at least once per
+silence deadline (default 60 s).** These calls count: `getbundletemplate` (by `payout`, on its
+reply), `getbundlenotices` (by `payout`), `submitbundlework` (by the prover in `task_id`) and
+`getbundleinputs` (by the prover in `task_id`, only for a task that prover was leased).
+
+A prover silent for longer than the deadline is treated as gone:
+
+- every lease it holds is released at once, except one whose proof has arrived and waits for its
+  verdict; the tasks are queued again and the long-polls woken. For each released lease the prover
+  gets an `expired` notice (section 3.4) when it next reads its notices: it MAY finish that task,
+  and its proof counts if it verifies first;
+- a lease released this way does not count toward its task's lease doubling (a copy that ran out
+  on its own clock does), and the release is not counted against the prover's placement rank;
+- its card slots stay taken: a slot frees when that task's proof arrives or the released lease's
+  original end passes, so a prover that was only cut off briefly is not given a full new set of
+  tasks on top of the ones its card is still proving. A prover that drops a task on its `expired`
+  notice is therefore offered that much less until the released lease's original end;
+- it is offered no task until it is heard from again; any call brings it back with its
+  registration.
+
+A proof it sends after the release is judged as one after expiry (D-4): first valid wins. A
+`b_internal` proof that verifies first counts and its record is the node's, paid once; a later
+copy's proof is `Duplicate`; an `a_job` or `b_top` whose pair was voided by the release is refused
+`Expired`. Going silent gains a prover nothing: its proof would win the same way had it stayed in
+touch, and the release only gives it a competitor.
+
+Being heard from never extends a lease: a lease runs out at its deadline whatever the prover sends.
+The rule needs nothing new on the wire.
+
+**Choosing the deadline.** The long-poll is held at most a third of the deadline (20 s at the
+default; section 3.1). The deployed `oboro` client reads its notices every 0.5 s from one polling
+thread, with a 60 s RPC read timeout, so a stalled tunnel can keep a live prover silent for up to
+60 s. Hence the 60 s default. Once prover clients put a short timeout (a few seconds) on
+`getbundlenotices`, a 20 s deadline is appropriate and returns a vanished prover's work sooner. A
+prover client that makes no call for longer than the deadline while it proves loses its pairs; the
+operator turns the rule off with `--miner-silence-ms 0`.
+
+`yugen-bundlerd --miner-silence-ms N` sets the deadline (default 60,000 ms).
 
 ## 4. Proof bytes
 
@@ -207,6 +248,9 @@ Words 0..4 of a top proof are the node digest. A prover MAY prefix this with the
 - Verify inputs and recompute the statement before proving (section 3.1).
 - Stop a task on `withdrawn`; it MAY finish one on `expired`.
 - Call `leavebundlework` before going away, so its leases go to others at once.
+- While holding leases, make a call (section 3.7) at least once per silence deadline (default
+  60 s), for example `getbundlenotices` every few seconds with a short timeout; a prover silent
+  past the deadline loses its leases.
 
 ## 6. Versioning
 

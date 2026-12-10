@@ -47,11 +47,15 @@ pub struct Profile {
 
 /// The shipped profiles. Illustrative round figures, not measurements: `fast-a` has System A
 /// faster than B, `slow-a` the reverse, `a2-b1` is `slow-a` with A at the time of two A jobs
-/// sharing one card (for `slots=2 slots_a=2 slots_b=1`).
-pub const PROFILES: [Profile; 3] = [
+/// sharing one card (for `slots=2 slots_a=2 slots_b=1`). `card-b8` has System B at 8 s and A at
+/// about 1 s, a card with free slots; with leases from run 11's measured medians
+/// (`predict_a=1.2 predict_bi=19.7 predict_bt=14.2`) a lease is longer than its proof, the case
+/// the prover liveness rule is for (docs/task-protocol.md §3.7).
+pub const PROFILES: [Profile; 4] = [
     Profile { name: "fast-a", prove_s: [1.0, 1.0, 1.8, 1.9, 2.0, 2.0], per_kind: 8, spread: 0.1 },
     Profile { name: "slow-a", prove_s: [3.0, 3.5, 1.25, 1.4, 1.5, 1.6], per_kind: 8, spread: 0.1 },
     Profile { name: "a2-b1", prove_s: [4.5, 5.0, 1.25, 1.4, 1.5, 1.6], per_kind: 8, spread: 0.1 },
+    Profile { name: "card-b8", prove_s: [1.2, 1.5, 8.0, 5.8, 8.0, 5.8], per_kind: 8, spread: 0.1 },
 ];
 
 /// The records of `profile`, as a samples file (deterministic: SplitMix64 seeded with `seed`).
