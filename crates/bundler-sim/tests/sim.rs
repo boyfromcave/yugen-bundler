@@ -223,27 +223,29 @@ fn miners_join_and_leave_mid_bundle_and_the_bundle_completes() {
 
 /// Prover liveness (docs/task-protocol.md §3.7): 220 transfers cut at once for 4 provers of 8
 /// slots (`card-b8`: System B at 8 s) with leases from run 11's measured medians (A 1.2 s, B
-/// Internal 19.7 s, B Top 14.2 s); one prover goes silent mid-run. With the rule (the default 20 s
-/// deadline) its leases are released at the deadline, not at their end: every run delivers within
-/// two block intervals of the cut (root proven plus run 11's 3.5 s root check and `submitbundle`).
-/// Without it (`miner_silence_ms` 0) one of these runs does not. SIMULATED.
+/// Internal 19.7 s, B Top 14.2 s); one prover goes silent mid-run. With the rule, at the default
+/// 60 s deadline and at 20 s, its leases are released at the deadline, not at their end: every run
+/// delivers within two block intervals of the cut (root proven plus run 11's 3.5 s root check and
+/// `submitbundle`). Without it (`miner_silence_ms` 0) one of these runs does not. SIMULATED.
 #[test]
 fn a_vanished_prover_costs_at_most_its_silence_deadline() {
     let s = Samples::parse(&synthetic(PROFILES.iter().find(|p| p.name == "card-b8").unwrap(), 1)).unwrap();
     let policy = Config { predicted: bundler_core::TaskTimes { a_ms: 1_200, b_internal_ms: 19_700, b_top_ms: 14_200 }, ..Config::default() };
+    assert_eq!(policy.miner_silence_ms, 60_000);
     let card = Card { slots: 8, slots_a: None, slots_b: None };
     const DELIVER_S: f64 = 3.5;
-    let mut worst = [0.0f64; 2];
-    let mut sum = [0.0f64; 2];
+    let deadlines = [0, policy.miner_silence_ms, 20_000];
+    let mut worst = [0.0f64; 3];
+    let mut sum = [0.0f64; 3];
     for kill in [10.0, 30.0, 50.0] {
         for seed in 1..=5 {
-            for (i, silence) in [0, policy.miner_silence_ms].into_iter().enumerate() {
+            for (i, silence) in deadlines.into_iter().enumerate() {
                 let p = Config { miner_silence_ms: silence, ..policy.clone() };
                 let r = autoscale_report_card(&s, 220, &[(0.0, 4), (kill, 3)], 1, seed, &p, card);
                 let w = r.burst_wall_s.unwrap_or_else(|| panic!("kill={kill} seed={seed} silence={silence}: no root")) + DELIVER_S;
                 assert_eq!(r.miners_silent, 1);
-                if i == 1 {
-                    assert!(w <= 150.0, "kill={kill} seed={seed}: delivered {w:.1} s after the cut");
+                if silence > 0 {
+                    assert!(w <= 150.0, "kill={kill} seed={seed} silence={silence}: delivered {w:.1} s after the cut");
                 } else {
                     assert_eq!(r.stats.leases_released_silent, 0);
                 }
@@ -253,5 +255,5 @@ fn a_vanished_prover_costs_at_most_its_silence_deadline() {
         }
     }
     assert!(worst[0] > 150.0, "without the rule a run misses two block intervals ({:.1} s)", worst[0]);
-    assert!(sum[1] < sum[0], "the rule shortens the mean: {:.1} against {:.1}", sum[1] / 15.0, sum[0] / 15.0);
+    assert!(sum[1] < sum[0] && sum[2] < sum[1], "the rule shortens the mean: {:?}", sum.map(|x| x / 15.0));
 }

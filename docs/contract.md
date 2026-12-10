@@ -307,7 +307,7 @@ registered with every limit at 255.
 change its registration on any later call. It leaves with `leavebundlework "payout"` (reply `true`
 if it was registered): every lease it holds is released at once, the tasks go to other miners, and
 its later proofs are refused. A miner that stops answering loses every lease it holds at once when
-it has not been heard from for `miner_silence_ms` (20 s; prover liveness, docs/task-protocol.md
+it has not been heard from for `miner_silence_ms` (60 s; prover liveness, docs/task-protocol.md
 §3.7): each is an `expired` notice, the task goes out again, and the release does not grow the next
 lease. A lease that runs out on its own clock first (C-27 sizes it) is an `expired` notice too and
 does grow the next one (C-23). A push miner not seen for `miner_gone_ms` (30 s) is offered no new

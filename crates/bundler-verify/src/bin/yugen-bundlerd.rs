@@ -6,7 +6,7 @@
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2serve 1] [--b2timeout-s 60] [--b2start-timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60] [--wallet-binary] [--wallet-reserve [--reserve-ttl-s 60] [--reserve-max 1024] [--reserve-per-client 2]]] \
-//!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] [--dispatch-order leaf|deadline|merge|captree] [--miner-silence-ms 20000] \
+//!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] [--dispatch-order leaf|deadline|merge|captree] [--miner-silence-ms 60000] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
 //!         [--blob-dir <dir> [--blob-max-bytes 8589934592] [--intake-max-lag 4096]] [--defer-b [--b-checks 2] [--b-timeout-s 30] [--b-pending-max 1024]] \

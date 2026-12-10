@@ -96,14 +96,19 @@ pub struct Config {
     pub miner_fresh_ms: Ms,
     /// A miner silent for longer than this gets no task at all.
     pub miner_gone_ms: Ms,
-    /// Prover liveness (docs/task-protocol.md §3.7): a miner that holds leases and has not been
-    /// heard from (any call that names it: `getbundletemplate`, `submitbundlework`,
-    /// `getbundlenotices`, `getbundleinputs`) for longer than this is treated as gone. Every lease
-    /// it holds without a proof in hand is released at once and its task re-queued, without
+    /// Prover liveness (docs/task-protocol.md §3.7): a miner that has not been heard from (any call
+    /// that names it: `getbundletemplate`, `submitbundlework`, `getbundlenotices`,
+    /// `getbundleinputs` for a task it was leased) for longer than this is treated as gone. Every
+    /// lease it holds without a proof in hand is released at once and its task re-queued, without
     /// counting toward the task's lease doubling (C-23); it gets no task until it is heard from
     /// again. Leases still run out on their own clock whatever a miner sends. The long-poll hold is
-    /// kept to a third of this, so a live miner waiting in a long-poll is never silent that long.
-    /// 0 turns the rule off.
+    /// kept to a third of this. 0 turns the rule off.
+    ///
+    /// 60 s by default: the deployed prover client reads with a 60 s RPC timeout on one polling
+    /// thread, so a stalled tunnel can keep a live prover silent that long. 20 s suits clients that
+    /// put a short timeout on `getbundlenotices`. Relation to `miner_gone_ms` (push placement only):
+    /// a push miner unseen for `miner_gone_ms` is offered no new task; its leases go at this
+    /// deadline. `miner_gone_ms` <= this is intended (new work stops before old work is taken back).
     pub miner_silence_ms: Ms,
     /// Salt of the order inside a class, `H(salt || nf_1)`.
     pub order_salt: [u8; 32],
@@ -194,7 +199,7 @@ impl Default for Config {
             spec_dup_copies: 1,
             miner_fresh_ms: 5_000,
             miner_gone_ms: 30_000,
-            miner_silence_ms: 20_000,
+            miner_silence_ms: 60_000,
             order_salt: [0u8; 32],
             relay_rate: params::WEIGHT_RATE,
             tx_overhead_bytes: 200,

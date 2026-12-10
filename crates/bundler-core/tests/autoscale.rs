@@ -379,6 +379,10 @@ fn a_prover_that_comes_back_is_paid_for_a_first_late_proof_once_and_takes_new_wo
     // Its Internal proof arrives after the release and before the re-issued copy's: it verifies
     // first, so it counts (D-4), once.
     r.now += 1;
+    // Sniping: the re-issued copy is live, and the late proof still wins if it verifies first
+    // (D-4, as after an expiry). Going silent gains the prover nothing: its proof would have won
+    // the same way had it stayed in touch, and the release only gave it a competitor.
+    assert!(r.b.tasks[&internal.task].leases.iter().any(|l| l.miner != back && !l.expired && !l.released), "a re-issued copy is live");
     let late = r.b.stats.late_accepted;
     assert!(ok(r.b.submit_proof(r.now, internal.task, back, testkit::prove(&internal, 64))));
     assert_eq!(r.b.stats.late_accepted, late + 1);
@@ -457,4 +461,119 @@ fn a_long_poll_is_held_a_third_of_the_silence_deadline_and_reading_notices_is_he
         let m = &b.miners[&mid];
         assert!(!m.gone && m.last_seen_ms + 1_000 >= now);
     });
+}
+
+/// A 2-slot pull prover proving two Internals (40 s each, leases 90 s) is cut off for 25 s
+/// (deadline 20 s) and returns with its card still busy on both: `(rig, its two copies, t0)`.
+fn back_after_25_s() -> (Rig, Vec<Assignment>, Ms) {
+    let mut cfg = Config { early_a: false, miner_silence_ms: 20_000, ..Config::one_shot() };
+    cfg.predicted = TaskTimes { a_ms: 60_000, b_internal_ms: 60_000, b_top_ms: 60_000 };
+    let mut r = rig_with(cfg, 0);
+    let mut m = testkit::miner(5);
+    (m.push, m.slots, m.slots_a, m.slots_b) = (false, 2, 2, 2);
+    assert!(r.b.register_miner(r.now, m));
+    r.submit(0, 16, 0);
+    let mine = r.b.pull(r.now, MinerId(5), 2, &|_, _| true);
+    assert_eq!(mine.len(), 2);
+    let t0 = r.now;
+    r.b.poll(t0 + 25_000);
+    let m = &r.b.miners[&MinerId(5)];
+    assert!(m.gone);
+    assert_eq!(r.b.stats.leases_released_silent, 2);
+    assert_eq!(m.busy.len(), 2, "its card is still proving both");
+    assert_eq!(m.missed, 0, "a silence release is not a miss");
+    // Back: no free slot, so nothing, although its two tasks are ready again.
+    assert!(r.b.pull(t0 + 25_001, MinerId(5), 8, &|_, _| true).is_empty());
+    assert!(!r.b.miners[&MinerId(5)].gone);
+    (r, mine, t0)
+}
+
+#[test]
+fn a_prover_back_from_a_short_silence_is_offered_only_its_truly_free_slots() {
+    let (mut r, mine, t0) = back_after_25_s();
+    let any = |_: TaskKind, _: u8| true;
+    // One proof arrives (late, first): one slot is free, so one new task. Its other task, still on
+    // its card, may come back to it as well: that takes no new slot (the same card work, re-bound).
+    assert!(ok(r.b.submit_proof(t0 + 30_000, mine[0].task, MinerId(5), testkit::prove(&mine[0], 64))));
+    let got = r.b.pull(t0 + 30_001, MinerId(5), 8, &any);
+    let new: Vec<_> = got.iter().filter(|a| a.task != mine[1].task).collect();
+    assert_eq!(new.len(), 1, "{:?}", got.iter().map(|a| (a.task, a.kind)).collect::<Vec<_>>());
+    assert_eq!(r.b.miners[&MinerId(5)].busy.len(), 2);
+}
+
+#[test]
+fn a_released_leases_slot_frees_at_its_original_end() {
+    let (mut r, mine, _) = back_after_25_s();
+    let end = mine.iter().map(|a| a.deadline_ms).max().unwrap();
+    assert!(r.b.pull(end - 1, MinerId(5), 8, &|_, _| true).is_empty());
+    assert_eq!(r.b.miners[&MinerId(5)].busy.len(), 2);
+    assert!(r.b.next_timer(end - 1).is_some_and(|t| t <= end));
+    assert_eq!(r.b.pull(end, MinerId(5), 8, &|_, _| true).len(), 2, "both slots free at the leases' end");
+}
+
+#[test]
+fn a_silence_release_wakes_a_held_long_poll() {
+    static NOW: AtomicU64 = AtomicU64::new(1_000);
+    let cfg = Config { early_a: false, miner_silence_ms: 20_000, predicted: TaskTimes { a_ms: 60_000, b_internal_ms: 60_000, b_top_ms: 60_000 }, ..Config::one_shot() };
+    let mut b = Bundler::new(cfg, MockVerifier);
+    testkit::seed_chain(&mut b, TIP);
+    let subs: Vec<_> = (0..4).map(|s| testkit::submission(&b, &testkit::transfer(s, 0, TIP, false), 64)).collect();
+    let api = Arc::new(CoreApi::with_clock(b, || NOW.load(Ordering::SeqCst)));
+    for s in &subs {
+        api.with(|b, now| b.submit_transfer(now, s.clone(), Source(0)));
+    }
+    let gone = wire::TemplateRequest { payout: Bytes(testkit::script(8)), max_tasks: Some(16), slots: Some(16), slots_a: Some(16), slots_b: Some(16), ..Default::default() };
+    assert_eq!(api.bundle_template(&gone).unwrap().ready, 0, "the vanishing prover holds every ready task");
+    let idle = wire::TemplateRequest { payout: Bytes(testkit::script(9)), max_tasks: Some(1), ..Default::default() };
+    let empty = api.bundle_template(&idle).unwrap();
+    assert!(empty.tasks.is_empty());
+    let id = empty.longpollid.clone();
+    let waiter = {
+        let api = api.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            (api.wait_tasks(&id, std::time::Duration::from_secs(60)), t0.elapsed())
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Past the silence deadline of the first prover, long before its 90 s leases end. The idle one
+    // is heard from (its notices) meanwhile.
+    NOW.store(1_000 + 20_002, Ordering::SeqCst);
+    api.notices(&idle.payout, 0).unwrap();
+    api.tick();
+    let (woke, took) = waiter.join().unwrap();
+    assert!(api.with(|b, _| b.stats.leases_released_silent) >= 1);
+    assert_eq!(api.with(|b, _| b.stats.leases_expired), 0);
+    assert!(woke && took < std::time::Duration::from_secs(5), "held {took:?} with work ready");
+    assert!(!api.bundle_template(&idle).unwrap().tasks.is_empty(), "the woken prover gets the work");
+}
+
+#[test]
+fn fetching_inputs_counts_as_contact_only_for_a_prover_leased_the_task() {
+    let mut b = Bundler::new(Config { early_a: false, ..Config::one_shot() }, MockVerifier);
+    testkit::seed_chain(&mut b, TIP);
+    let subs: Vec<_> = (0..4).map(|s| testkit::submission(&b, &testkit::transfer(s, 0, TIP, false), 64)).collect();
+    let api = CoreApi::new(b);
+    for s in &subs {
+        api.with(|b, now| b.submit_transfer(now, s.clone(), Source(0)));
+    }
+    let (pa, pb) = (Bytes(testkit::script(3)), Bytes(testkit::script(4)));
+    let got = api.bundle_template(&wire::TemplateRequest { payout: pa.clone(), ..Default::default() }).unwrap();
+    let task = got.tasks[0].task_id.clone();
+    api.bundle_template(&wire::TemplateRequest { payout: pb.clone(), kinds: Some(vec![]), ..Default::default() }).unwrap();
+    let ids = api.with(|b, _| {
+        let id = |p: &Bytes| b.miners.values().find(|m| m.info.payout == p.0).unwrap().info.id;
+        (id(&pa), id(&pb))
+    });
+    api.with(|b, _| {
+        for m in b.miners.values_mut() {
+            m.last_seen_ms = 0;
+        }
+    });
+    let tid = task.split_once('.').unwrap().0;
+    // A made-up id naming the other prover: served (inputs are public) but no contact.
+    api.bundle_inputs(&format!("{tid}.{}", ids.1 .0)).unwrap();
+    assert_eq!(api.with(|b, _| b.miners[&ids.1].last_seen_ms), 0);
+    api.bundle_inputs(&task).unwrap();
+    assert!(api.with(|b, _| b.miners[&ids.0].last_seen_ms) > 0);
 }

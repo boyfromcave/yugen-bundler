@@ -269,6 +269,10 @@ pub struct Bundler<V> {
     pub pool: Option<(i64, i64)>,
     next_id: u64,
     jobs_seq: u64,
+    /// Prover liveness: the earliest a miner still counted live can pass its silence deadline.
+    silence_due: Ms,
+    /// Card slots of leases released for silence, kept until the lease's original end.
+    silent_slots: BTreeMap<(MinerId, TaskId), Ms>,
 }
 
 /// How long past its deadline a lease whose proof arrived waits for the verdict before it runs out
@@ -323,6 +327,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             next_id: 1,
             jobs_seq: 0,
             pool: None,
+            silence_due: 0,
+            silent_slots: BTreeMap::new(),
         }
     }
 
@@ -921,6 +927,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 self.miners.insert(id, Miner { info, times, last_seen_ms: now, last_assigned_ms: 0, busy: BTreeSet::new(), busy_a: BTreeSet::new(), reserved: 0, missed: 0, done: 0, invalid: 0, gone: false });
             }
         }
+        // A new or returning miner's deadline may come before the next one checked (`release_silent`).
+        self.silence_due = self.silence_due.min(now + self.cfg.miner_silence_ms + 1);
         true
     }
 
@@ -928,7 +936,11 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     pub fn miner_seen(&mut self, now: Ms, id: MinerId, rtt_ms: Option<Ms>) {
         if let Some(m) = self.miners.get_mut(&id) {
             m.last_seen_ms = now;
-            m.gone = false;
+            if m.gone {
+                // Back: its deadline counts again.
+                m.gone = false;
+                self.silence_due = self.silence_due.min(now + self.cfg.miner_silence_ms + 1);
+            }
             if let Some(r) = rtt_ms {
                 m.info.rtt_ms = r;
             }
@@ -940,9 +952,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         if let Some(m) = self.miners.get_mut(&miner) {
             m.busy.remove(&task);
             m.busy_a.remove(&task);
-            m.last_seen_ms = now;
-            m.gone = false;
         }
+        self.miner_seen(now, miner, None);
     }
 
     /// A miner leaves (deregisters). Every live lease it holds is released at once, not only those
@@ -1781,19 +1792,30 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         }
     }
 
-    /// Prover liveness (`Config::miner_silence_ms`, docs/task-protocol.md §3.7): every miner that
-    /// holds leases and has not been heard from within the deadline is gone. Each lease it holds
-    /// without a proof in hand is released now and its task re-queued, as [`Self::remove_miner`]
-    /// does, with two differences: the lease is not `timed_out` (the task was not slow, so its next
-    /// copy's lease does not double, C-23), and the miner stays registered, so that any later call
-    /// brings it back with its registration. A proof it sends later is judged as one after expiry:
-    /// an Internal that verifies first still counts (D-4); a voided pair member is refused `Expired`.
+    /// Prover liveness (`Config::miner_silence_ms`, docs/task-protocol.md §3.7): every miner not
+    /// heard from within the deadline is gone. Each lease it holds without a proof in hand is
+    /// released now and its task re-queued, as [`Self::remove_miner`] does, with these differences:
+    /// - the lease is not `timed_out` (the task was not slow, so its next copy's lease does not
+    ///   double, C-23);
+    /// - the miner stays registered, so any later call brings it back with its registration;
+    /// - its card slots (`busy`, `busy_a`, a held early-Top slot) are kept: its card may still be
+    ///   proving those tasks, so a prover that was only cut off briefly is not handed a full new set
+    ///   on top of them. Each slot frees when its proof arrives or the released lease's original
+    ///   end passes ([`Self::free_silent_slots`]);
+    /// - it is not counted `missed`: a relay or tunnel hiccup would otherwise rank down every
+    ///   prover behind it.
+    ///
+    /// A proof it sends later is judged as one after expiry: an Internal that verifies first still
+    /// counts (D-4), once; a voided pair member is refused `Expired`.
     fn release_silent(&mut self, now: Ms) {
         let limit = self.cfg.miner_silence_ms;
-        if limit == 0 {
+        if limit == 0 || now < self.silence_due {
             return;
         }
         let silent: BTreeSet<MinerId> = self.miners.values().filter(|m| !m.gone && now.saturating_sub(m.last_seen_ms) > limit).map(|m| m.info.id).collect();
+        // The next time any miner still counted live can pass the deadline (`miner_seen` only moves
+        // it later): until then the check is skipped.
+        self.silence_due = self.miners.values().filter(|m| !m.gone && !silent.contains(&m.info.id)).map(|m| m.last_seen_ms + limit + 1).min().unwrap_or(Ms::MAX);
         if silent.is_empty() {
             return;
         }
@@ -1802,15 +1824,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         let holders: BTreeSet<MinerId> = held.iter().flat_map(|t| self.tasks[t].leases.iter().filter(|l| live(l)).map(|l| l.miner)).collect();
         for id in &silent {
             let m = self.miners.get_mut(id).unwrap();
-            // A silent miner holding nothing has nothing to release: idle, it is offered nothing anyway.
-            if holders.contains(id) || !m.busy.is_empty() || m.reserved > 0 {
-                m.gone = true;
-                m.busy.clear();
-                m.busy_a.clear();
-                // A designated early Top waiting for this miner is voided when the Internals verify
-                // (`issue_early_top` finds no held slot).
-                m.reserved = 0;
-                m.missed += 1;
+            // Gone until heard from: offered nothing (an idle one is offered nothing anyway).
+            m.gone = true;
+            if holders.contains(id) {
                 self.stats.miners_gone += 1;
             }
         }
@@ -1822,20 +1838,36 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 l.expired = true;
                 self.stats.leases_released_silent += 1;
                 self.notices.push(Notice { task: t, miner: l.miner, kind: NoticeKind::Expired });
+                self.silent_slots.insert((l.miner, t), Self::lease_end(l));
                 voids.extend(l.desig);
             }
             let node = task.node;
             if task.paired() {
-                // L2: the member is reissued, which voids its pair.
+                // L2: the member is reissued, which voids its pair; `refresh_pair` moves the
+                // long-poll sequence when the pair's tasks are ready again.
                 for d in voids {
                     self.void_desig(now, node, d, true);
                 }
                 self.refresh_pair(node);
             } else if task.state == TaskState::Ready && task.active() == 0 {
-                self.leased.remove(&t);
-                self.ready.insert(t);
-                // Re-queued: wake the long-polls (fix/requeue-wake makes every re-queue do this).
-                self.jobs_seq += 1;
+                self.requeue(t);
+            }
+        }
+    }
+
+    /// The card slots of leases released for silence whose original end has passed are free again,
+    /// unless the miner holds a live copy of that task again.
+    fn free_silent_slots(&mut self, now: Ms) {
+        if self.silent_slots.first_key_value().is_none() {
+            return;
+        }
+        let due: Vec<(MinerId, TaskId)> = self.silent_slots.iter().filter(|(_, end)| **end <= now).map(|(k, _)| *k).collect();
+        for (mid, tid) in due {
+            self.silent_slots.remove(&(mid, tid));
+            let again = self.tasks.get(&tid).is_some_and(|t| t.leases.iter().any(|l| l.miner == mid && !l.released && !l.expired));
+            if let Some(m) = self.miners.get_mut(&mid).filter(|_| !again) {
+                m.busy.remove(&tid);
+                m.busy_a.remove(&tid);
             }
         }
     }
@@ -2431,6 +2463,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     pub fn poll(&mut self, now: Ms) -> Vec<Assignment> {
         let before = self.jobs_seq;
         self.release_silent(now);
+        self.free_silent_slots(now);
         self.expire_leases(now);
         self.assemble(now);
         let mut out = std::mem::take(&mut self.outbox);
@@ -2454,7 +2487,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// it, so a miner that declares its slots is told its next tasks as soon as their inputs exist.
     pub fn pull_ahead(&mut self, now: Ms, mid: MinerId, max: usize, want: &dyn Fn(TaskKind, u8) -> bool, ahead: usize) -> Vec<Assignment> {
         self.miner_seen(now, mid, None);
+        // Cheap unless a silence deadline has passed (`silence_due`).
         self.release_silent(now);
+        self.free_silent_slots(now);
         self.expire_leases(now);
         self.assemble(now);
         let mut order: Vec<_> = self.ready.iter().map(|t| self.priority(&self.tasks[t])).collect();
@@ -2552,6 +2587,9 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             }
         };
         let silence = self.cfg.miner_silence_ms;
+        for end in self.silent_slots.values() {
+            put(*end);
+        }
         for id in &self.leased {
             for l in self.tasks[id].leases.iter().filter(|l| !l.expired && !l.released) {
                 put(Self::lease_end(l));

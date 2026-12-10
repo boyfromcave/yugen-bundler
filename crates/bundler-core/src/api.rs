@@ -699,11 +699,14 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
     fn bundle_inputs(&self, task_id: &str) -> Result<wire::BundleInputs, ApiError> {
         let Some((tid, mid)) = Self::parse_id(task_id) else { return Err(ApiError::new(wire::codes::INVALID_PARAMS, "no such task")) };
         let mut g = self.inner.lock().unwrap();
-        // Prover liveness: fetching a task's inputs is hearing from the prover the task id names.
-        let now = (self.clock)();
-        g.b.miner_seen(now, mid, None);
         if !g.b.tasks.contains_key(&tid) || !g.b.nodes.get(&g.b.tasks[&tid].node).is_some_and(|n| !matches!(n.state, NodeState::Dead(_))) {
             return Err(ApiError::new(wire::codes::INVALID_PARAMS, "no such task"));
+        }
+        // Prover liveness: fetching a task's inputs is hearing from the prover the task id names,
+        // only if that prover was leased the task (a made-up id is no contact).
+        if g.b.tasks[&tid].leases.iter().any(|l| l.miner == mid) {
+            let now = (self.clock)();
+            g.b.miner_seen(now, mid, None);
         }
         let list = Self::inputs(&g.b, tid);
         drop(g);
