@@ -51,12 +51,12 @@ fn every_withdrawal_and_every_lease_expiry_reaches_the_named_miner() {
     r.b.poll(r.now);
     let notes = r.b.drain_notices();
     let cancels: Vec<_> = r.b.drain_events().into_iter().filter_map(|e| if let Event::CancelTask { task, miner } = e { Some((task, miner)) } else { None }).collect();
-    assert!(notes.contains(&Notice { task: first.task, miner: first.miner, kind: NoticeKind::Expired }), "{notes:?}");
-    assert!(notes.contains(&Notice { task: other.task, miner: other.miner, kind: NoticeKind::Withdrawn }), "{notes:?}");
+    assert!(notes.contains(&Notice { task: first.task, miner: first.miner, kind: NoticeKind::Expired, copy: first.copy }), "{notes:?}");
+    assert!(notes.contains(&Notice { task: other.task, miner: other.miner, kind: NoticeKind::Withdrawn, copy: other.copy }), "{notes:?}");
     // Criterion: every CancelTask has its withdrawal notice to the same miner.
     assert!(!cancels.is_empty());
     for (task, miner) in cancels {
-        assert!(notes.contains(&Notice { task, miner, kind: NoticeKind::Withdrawn }), "{task:?} {miner:?}: {notes:?}");
+        assert!(notes.iter().any(|n| n.task == task && n.miner == miner && n.kind == NoticeKind::Withdrawn), "{task:?} {miner:?}: {notes:?}");
     }
     let expired = notes.iter().filter(|n| n.kind == NoticeKind::Expired).count() as u64;
     assert_eq!(expired, r.b.stats.leases_expired, "one expiry notice a lease that ran out");
@@ -114,7 +114,7 @@ fn internal_holders_get_the_four_cells_when_the_pair_is_designated() {
         let cells = statement::record_cells(&node.desigs[0].bound.tree);
         let notes = r.b.drain_notices();
         for a in &internals {
-            assert!(notes.contains(&Notice { task: a.task, miner: a.miner, kind: NoticeKind::Records(cells) }), "early={early}: {notes:?}");
+            assert!(notes.contains(&Notice { task: a.task, miner: a.miner, kind: NoticeKind::Records(cells), copy: a.copy }), "early={early}: {notes:?}");
             // The cells are the ones the pair's digest is over, its own included.
             let TaskKind::BInternal(h) = a.kind else { unreachable!() };
             assert_eq!(cells[1 + h as usize], statement::rec_cell(&a.payout));

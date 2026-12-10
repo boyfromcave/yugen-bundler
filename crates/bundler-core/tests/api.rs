@@ -45,7 +45,9 @@ fn a_pull_miner_proves_a_tree_through_the_trait() {
     // Miner side: a payout that is no record template is an error; a good one leases tasks.
     assert_eq!(api.bundle_template(&wire::TemplateRequest { payout: Bytes(vec![1, 2]), ..Default::default() }).unwrap_err().code, wire::codes::BAD_PAYOUT);
     assert!(api.wait_tasks("no-such-id", Duration::from_millis(1)));
-    let req = wire::TemplateRequest { payout: Bytes(testkit::script(7)), max_tasks: Some(4), ..Default::default() };
+    // It declares its slots (no limit): a refused task is leased to it again in the next reply
+    // whatever else it holds.
+    let req = wire::TemplateRequest { payout: Bytes(testkit::script(7)), max_tasks: Some(4), slots: Some(u8::MAX), ..Default::default() };
     let mut done = 0;
     let mut seen_merge = false;
     loop {
@@ -77,8 +79,8 @@ fn a_pull_miner_proves_a_tree_through_the_trait() {
                 None => {
                     assert_eq!(task.kind, wire::TaskKind::BInternal);
                     assert_eq!(c.attr.0, [0; 32]);
-                    let (tid, mid) = task.task_id.split_once('.').unwrap();
-                    let (tid, mid) = (TaskId(tid.parse().unwrap()), MinerId(mid.parse().unwrap()));
+                    let mut id = task.task_id.split('.');
+                    let (tid, mid) = (TaskId(id.next().unwrap().parse().unwrap()), MinerId(id.next().unwrap().parse().unwrap()));
                     let want = api.with(|b, _| b.internal_statement(b.tasks[&tid].node, task.statement.half.unwrap(), &b.miners[&mid].info.payout));
                     assert_eq!(task.statement.digest.0, want);
                 }
@@ -112,14 +114,17 @@ fn a_pull_miner_proves_a_tree_through_the_trait() {
                 x => panic!("{x:?}"),
             }
             let again = api.bundle_template(&wire::TemplateRequest { max_tasks: Some(64), ..req.clone() }).unwrap();
-            let same = again.tasks.iter().find(|x| x.task_id == task.task_id).expect("a refused task goes out again");
+            // The same task, a new copy: its id names the new lease (`task.miner.copy`).
+            let task_of = |id: &str| id.split('.').next().unwrap().to_string();
+            let same = again.tasks.iter().find(|x| task_of(&x.task_id) == task_of(&task.task_id)).expect("a refused task goes out again");
+            assert_ne!(same.task_id, task.task_id, "a new copy has an id of its own");
             let ok = wire::SubmitWork { task_id: same.task_id.clone(), proof: Some(Bytes(MockVerifier::task_proof(kind, &same.statement.digest.0, 70))), proof_url: None, proof_sha256: None, latency: None };
             let r = api.submit_work(ok.clone()).unwrap();
             assert_eq!(r.verdict, wire::Verdict::Accepted, "{:?}", r.reason);
             assert_eq!(api.submit_work(ok).unwrap().reason, Some(wire::WorkRefusal::Duplicate));
             done += 1;
             // Whatever else was leased in `again` is proved too, so the loop ends.
-            for other in again.tasks.iter().filter(|x| x.task_id != task.task_id) {
+            for other in again.tasks.iter().filter(|x| x.task_id != same.task_id) {
                 let k = task_kind(other);
                 let w = wire::SubmitWork { task_id: other.task_id.clone(), proof: Some(Bytes(MockVerifier::task_proof(k, &other.statement.digest.0, 70))), proof_url: None, proof_sha256: None, latency: None };
                 if api.submit_work(w).unwrap().verdict == wire::Verdict::Accepted {

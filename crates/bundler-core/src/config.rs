@@ -159,6 +159,14 @@ pub struct Config {
     pub delivered_hold_blocks: u32,
     /// The order ready tasks go out in (`docs/dispatch-order.md`).
     pub dispatch_order: DispatchOrder,
+    /// The slots (`slots`, `slots_a`, `slots_b`) of a pull miner that has declared none
+    /// (`getbundletemplate` options, docs/task-protocol.md §3.1): one card proving one System A and
+    /// two System B tasks at once. Each is leased at most that many tasks it can start, plus
+    /// `prepared_max` announced ahead with leases that cover the wait (C-28); the rest stay in the
+    /// bundler's queue, where any prover with a free slot takes them. `(255, 255, 255)` is the
+    /// behaviour before: as many tasks as the miner asks for, each lease running while the task
+    /// waits in the miner's own queue (docs/lease-sizing.md).
+    pub undeclared_slots: (u8, u8, u8),
 }
 
 impl Config {
@@ -218,6 +226,7 @@ impl Default for Config {
             prepared_max: 2,
             delivered_hold_blocks: 3,
             dispatch_order: DispatchOrder::LeafFirst,
+            undeclared_slots: (3, 1, 2),
         }
     }
 }

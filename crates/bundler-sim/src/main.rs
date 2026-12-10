@@ -9,6 +9,10 @@
 //! - `stats n=1500 workers=87 runs=1`: one burst a seed with the bundler's counters.
 //! - `dispatch n=220 provers=4 kill=30 orders=leaf,merge,captree,deadline seeds=1..5` (or `rate=20 secs=750`):
 //!   the dispatch-order study (`docs/dispatch-order.md`, `src/dispatch.rs`), fast-testnet task times.
+//! - `pull n=219 cards=4 kill=100 seeds=1..5 declare=- cap=3,1,2 ids=copy`: pull provers with card
+//!   queues (`src/pull.rs`, docs/sim.md "Pull provers and card queues"); `cap=255,255,255 ids=task`
+//!   is the bundler before the lease fix (no slot limit for a prover that declares none, notices
+//!   naming a task and a miner only).
 //! - `steady pools=2 miners=60 rate=20 duration=3600 seed=1 policy=tp4|drop recap=1 handoff=0.5 ...`.
 
 use bundler_core::{Config, DispatchOrder, LivenessPolicy};
@@ -162,6 +166,7 @@ fn main() {
             println!("simulated   dead_weight_bytes={} of bundle_bytes={} ({:.2}%)", r.dead_weight_bytes, r.bundle_bytes, 100.0 * r.dead_weight_bytes as f64 / r.bundle_bytes.max(1) as f64);
         }
         "dispatch" => dispatch_mode(&kv),
+        "pull" => pull_mode(&kv),
         _ => eprintln!("usage: bundler-sim burst|needed|steady key=value ... (see src/main.rs)"),
     }
 }
@@ -229,4 +234,70 @@ fn dispatch_mode(kv: &BTreeMap<String, String>) {
             mean(&first),
         );
     }
+}
+
+/// `pull`: pull provers whose cards queue what they are leased; one line, SIMULATED.
+fn pull_mode(kv: &BTreeMap<String, String>) {
+    use bundler_sim::pull::{run, PParams};
+    let f = |k: &str, d: f64| kv.get(k).map_or(d, |v| v.parse().expect(k));
+    let (s0, s1) = kv.get("seeds").map_or((1, 5), |v| {
+        let (a, b) = v.split_once("..").expect("seeds=a..b");
+        (a.parse().expect("seed"), b.parse().expect("seed"))
+    });
+    let declared = kv.get("declare").filter(|v| v.as_str() != "-").map(|v| {
+        let x: Vec<u8> = v.split(',').map(|y| y.parse().expect("declare=s,a,b")).collect();
+        (x[0], x[1], x[2])
+    });
+    let mut base = PParams::default();
+    let scale = f("bscale", 1.0);
+    for t in [&mut base.times.b_internal0, &mut base.times.b_top0, &mut base.times.b_internal, &mut base.times.b_top] {
+        t.0 *= scale;
+        t.3 *= scale;
+    }
+    let (mut cut, mut exp, mut live, mut sil, mut copies, mut drops, mut wasted, mut held, mut left, mut roots) = (vec![], 0, 0, 0, 0, 0, 0, 0, 0, Vec::<String>::new());
+    for seed in s0..=s1 {
+        let mut p = PParams { seed, cards: f("cards", 4.0) as u32, n: f("n", 219.0) as u64, arrive_ms: (f("arrive", 20.0) * 1000.0) as u64, arrive_at_ms: (f("arrive_at", 25.0) * 1000.0) as u64, declared, kill_after_cut_ms: match kv.get("kill").map(|v| v.as_str()) { Some("-") => None, v => Some((v.unwrap_or("100").parse::<f64>().expect("kill") * 1000.0) as u64) }, k_b: f("k_b", 2.0) as usize, k_a: f("k_a", 1.0) as usize, b_gain: f("b_gain", 1.0), blocks_max: f("blocks", 60.0) as u32, ..base.clone() };
+        p.cfg.miner_silence_ms = (f("silence", 60.0) * 1000.0) as u64;
+        p.copy_ids = kv.get("ids").map_or(true, |v| v == "copy");
+        if let Some(c) = kv.get("cap") {
+            p.cfg.undeclared_slots = parse_cap(c);
+        }
+        let r = run(p);
+        cut.extend(r.cut_to_deliver_ms.iter().map(|x| *x as f64 / 1000.0));
+        roots.push(r.delivered.iter().zip(&r.cut_to_deliver_ms).map(|(n, t)| format!("{n}@{}", t / 1000)).collect::<Vec<_>>().join("+"));
+        exp += r.leases_expired;
+        live += r.expired_live;
+        sil += r.released_silent;
+        copies += r.copies_issued;
+        drops += r.dropped;
+        wasted += r.wasted_proofs;
+        held = held.max(r.max_held);
+        left += r.submitted - r.mined;
+    }
+    let runs = (s1 - s0 + 1) as f64;
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
+    println!(
+        "simulated pull n={} cards={} kill={} declare={} cap={} ids={} bscale={scale} seeds={s0}..{s1} roots(transfers@cut_to_deliver_s)={} cut_to_deliver_mean_s={:.0} cut_to_deliver_max_s={:.0} expired_a_run={:.1} expired_live_a_run={:.1} released_silent_a_run={:.1} copies_a_run={:.0} dropped_a_run={:.1} wasted_proofs_a_run={:.1} max_leases_one_card={held} left={left}",
+        f("n", 219.0),
+        f("cards", 4.0),
+        kv.get("kill").map_or("100", |s| s.as_str()),
+        kv.get("declare").map_or("-", |s| s.as_str()),
+        kv.get("cap").map_or("3,1,2", |s| s.as_str()),
+        kv.get("ids").map_or("copy", |s| s.as_str()),
+        roots.join(","),
+        mean(&cut),
+        max(&cut),
+        exp as f64 / runs,
+        live as f64 / runs,
+        sil as f64 / runs,
+        copies as f64 / runs,
+        drops as f64 / runs,
+        wasted as f64 / runs,
+    );
+}
+
+fn parse_cap(v: &str) -> (u8, u8, u8) {
+    let x: Vec<u8> = v.split(',').map(|y| y.parse().expect("cap=s,a,b")).collect();
+    (x[0], x[1], x[2])
 }

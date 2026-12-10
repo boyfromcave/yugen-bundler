@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bundler_proto as wire;
 use bundler_proto::{ApiError, BundlerApi, Bytes, Hash32};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use yugen_ref::params;
@@ -60,6 +60,16 @@ struct Inner<V> {
     notices: BTreeMap<MinerId, (u64, VecDeque<wire::BundleNotice>)>,
     /// Verdicts applied from the pool, waiting for the request that submitted them (C-31).
     verdicts: BTreeMap<(TaskId, MinerId), WorkResult>,
+    /// Pull miners that have declared any of `slots`, `slots_a`, `slots_b`: their undeclared fields
+    /// are 255; a miner that declared none has `Config::undeclared_slots`.
+    declared: BTreeSet<MinerId>,
+}
+
+/// The wire `task_id` of one copy: `task.miner.copy` (docs/task-protocol.md §3.1). The copy index
+/// keeps the ids of two copies of a task leased to one miner apart, so a notice about the earlier
+/// copy never names the later one. `CoreApi::parse_id` also accepts the older `task.miner`.
+fn wire_id(task: TaskId, miner: MinerId, copy: u32) -> String {
+    format!("{}.{}.{}", task.0, miner.0, copy)
 }
 
 /// Verdicts kept for requests that gave up waiting; the oldest are dropped past this.
@@ -80,7 +90,7 @@ impl<V: ProofVerifier + DepositCheck> Inner<V> {
                 NoticeKind::Expired => (wire::NoticeKind::Expired, None),
                 NoticeKind::Records(c) => (wire::NoticeKind::Records, Some(c.map(Hash32))),
             };
-            q.push_back(wire::BundleNotice { seq: *seq, task_id: format!("{}.{}", n.task.0, n.miner.0), notice, records });
+            q.push_back(wire::BundleNotice { seq: *seq, task_id: wire_id(n.task, n.miner, n.copy), notice, records });
             if q.len() > NOTICE_QUEUE_MAX {
                 q.pop_front();
             }
@@ -108,7 +118,7 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
     }
 
     pub fn with_clock(b: Bundler<V>, clock: fn() -> Ms) -> Self {
-        CoreApi { inner: Mutex::new(Inner { b, by_script: BTreeMap::new(), next_miner: 1 << 30, notices: BTreeMap::new(), verdicts: BTreeMap::new() }), changed: Condvar::new(), clock, inputs_url: "/bundleinputs".into(), pool: None, verify_wait: Duration::from_secs(900), intake: None }
+        CoreApi { inner: Mutex::new(Inner { b, by_script: BTreeMap::new(), next_miner: 1 << 30, notices: BTreeMap::new(), verdicts: BTreeMap::new(), declared: BTreeSet::new() }), changed: Condvar::new(), clock, inputs_url: "/bundleinputs".into(), pool: None, verify_wait: Duration::from_secs(900), intake: None }
     }
 
     /// Verify task proofs on `pool` (a `SplitPool` keeps System B on its own queue).
@@ -411,10 +421,10 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             TaskKind::BInternal(h) => (wire::TaskKind::BInternal, Some(h), if h == 0 { wire::Slot::I1 } else { wire::Slot::I2 }),
             TaskKind::BTop => (wire::TaskKind::BTop, None, wire::Slot::T),
         };
-        let id = format!("{}.{}", a.task.0, a.miner.0);
+        let id = wire_id(a.task, a.miner, a.copy);
         // The partner of an A or Top copy: the other member of its pair (L2).
         let partner = a.desig.and_then(|d| {
-            n.tasks.iter().filter(|t| **t != a.task).filter_map(|t| b.tasks.get(t)).filter(|t| t.paired()).find_map(|t| t.leases.iter().find(|l| l.desig == Some(d)).map(|l| format!("{}.{}", t.id.0, l.miner.0)))
+            n.tasks.iter().filter(|t| **t != a.task).filter_map(|t| b.tasks.get(t)).filter(|t| t.paired()).find_map(|t| t.leases.iter().position(|l| l.desig == Some(d)).map(|i| wire_id(t.id, t.leases[i].miner, i as u32)))
         });
         // C-28 gap 2: an Internal copy carries the cells known now; the rest come by notice.
         let (known, pending) = match a.kind {
@@ -508,8 +518,17 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
         out
     }
 
+    /// `task.miner.copy`, or `task.miner` as before the copy index: the task and the miner. A proof
+    /// is held to the miner's latest copy of the task whichever copy its id names.
     fn parse_id(id: &str) -> Option<(TaskId, MinerId)> {
-        let (t, m) = id.split_once('.')?;
+        let (t, rest) = id.split_once('.')?;
+        let m = match rest.split_once('.') {
+            Some((m, c)) => {
+                c.parse::<u32>().ok()?;
+                m
+            }
+            None => rest,
+        };
         Some((TaskId(t.parse().ok()?), MinerId(m.parse().ok()?)))
     }
 }
@@ -602,15 +621,24 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
                 g.next_miner += 1;
                 let mid = MinerId(g.next_miner);
                 g.by_script.insert(req.payout.0.clone(), mid);
-                // A pull miner: never pushed to; without declared slots, as many tasks in flight as
-                // it asks for.
-                g.b.register_miner(now, MinerInfo { id: mid, payout: req.payout.0.clone(), system_a: true, system_b: true, slots: u8::MAX, slots_a: u8::MAX, slots_b: u8::MAX, relay: 0, rtt_ms: 0, push: false });
+                // A pull miner: never pushed to. Until it declares slots it is taken for one card
+                // (`Config::undeclared_slots`): what it cannot start now stays in the bundler's
+                // queue for any free prover, instead of waiting in its own queue on a running lease.
+                let (slots, slots_a, slots_b) = g.b.cfg.undeclared_slots;
+                g.b.register_miner(now, MinerInfo { id: mid, payout: req.payout.0.clone(), system_a: true, system_b: true, slots, slots_a, slots_b, relay: 0, rtt_ms: 0, push: false });
                 mid
             }
         };
         // Registration fields (contract §3.6, C-25) on any call: a miner may change them at any time.
+        let declares = req.slots.is_some() || req.slots_a.is_some() || req.slots_b.is_some();
+        let first_declaration = declares && g.declared.insert(mid);
         if let Some(m) = g.b.miners.get(&mid) {
             let mut info = m.info.clone();
+            if first_declaration {
+                // A miner that declares its slots is held to them alone: a field it leaves out is no
+                // limit (255), as before `Config::undeclared_slots`.
+                (info.slots, info.slots_a, info.slots_b) = (u8::MAX, u8::MAX, u8::MAX);
+            }
             info.system_a = req.system_a.unwrap_or(info.system_a);
             info.system_b = req.system_b.unwrap_or(info.system_b);
             info.slots = req.slots.unwrap_or(info.slots);

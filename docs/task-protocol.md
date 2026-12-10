@@ -105,17 +105,28 @@ Leases ready tasks to the prover known by `payout`, and registers or updates it.
 | `options.longpollid` | string | if equal to the current id, the call is held until the ready set changes or `LONGPOLL_MAX_MS` pass; a bundler with prover liveness on (section 3.7) holds it at most a third of its silence deadline and then answers with no task and the same id |
 | `options.max_tasks` | integer | tasks to lease in this reply (default 1) |
 | `options.system_a`, `options.system_b` | bool | which proof systems the prover proves (default both) |
-| `options.slots`, `slots_a`, `slots_b` | 1..255 | tasks in flight at once, and at most this many of each system (default 255: no limit) |
+| `options.slots`, `slots_a`, `slots_b` | 1..255 | tasks the prover can start at once, and at most this many of each system (see below) |
 
 Registration fields are applied on every call; an absent one keeps the registered value. A prover
-holding more leases than free slots is given at most 2 prepared tasks ahead.
+holding more leases than free slots is given at most 2 prepared tasks ahead; the lease of each
+covers one predicted proof time for each task leased ahead of it beyond its slots (of all systems,
+or of its own system, whichever is more).
+
+**Slots of a prover that declares none.** A prover that has never sent `slots`, `slots_a` or
+`slots_b` is taken for one card that starts one System A and two System B tasks at once (`slots` 3,
+`slots_a` 1, `slots_b` 2; `yugen-bundlerd --undeclared-slots S,A,B`, `255,255,255` for no limit).
+A lease runs from its grant, so a task leased to a prover that cannot start it yet would spend its
+lease in the prover's own queue; tasks beyond what a prover can start stay in the bundler's ready
+set, where any prover with a free slot takes them (docs/lease-sizing.md). Once a prover sends any of
+the three, it is held to what it sent and an absent one of the three is 255. A prover that runs more
+(or fewer) proofs at once SHOULD declare its slots.
 
 Reply `BundleTemplate`: `longpollid`, `tasks` (array of `BundleTask`, empty when none is ready),
 `ready` (ready tasks left unleased). A `BundleTask`:
 
 | Field | Meaning |
 |---|---|
-| `task_id` | the bundler's id of this lease's task |
+| `task_id` | the id of this lease: opaque to the prover; two copies of one task leased to one prover have different ids (`yugen-bundlerd` writes `task.prover.copy`, and accepts its earlier `task.prover` form in `submitbundlework` and `getbundleinputs`) |
 | `node` | equals `statement.digest` |
 | `kind`, `level`, `class`, `critical`, `auth_mode` | task kind; tree level (0 sub-bundle, 1-5 merges); fee class 0-3; on the critical path to a pending cap; the node's `auth_mode` |
 | `statement` | `digest`, `cells` (`depth`, `auth_mode`, `count`, `content`, `attr`, `proofs`), `children`, `half` (`b_internal` only) |
@@ -167,7 +178,9 @@ Reply `SubmitWorkReply`: `task_id`, `verdict` (`accepted` or `refused`), `reason
 ### 3.4 `getbundlenotices "payout" [after]`
 
 The notices for the prover known by `payout` with `seq > after` (default 0), oldest first; the last
-4,096 are kept per prover. Reply `{"notices": [BundleNotice]}`; a notice is `seq`, `task_id`,
+4,096 are kept per prover. A notice names one lease by its `task_id`: an `expired` or `withdrawn`
+notice about an earlier copy of a task never names a later copy of it leased to the same prover, so
+a prover MAY drop exactly the lease a notice names. Reply `{"notices": [BundleNotice]}`; a notice is `seq`, `task_id`,
 `notice` (`withdrawn`, `expired`, `records`) and, for `records`, the four cells
 `c_A, c_I1, c_I2, c_T`. The same notices MAY be published on the ZMQ topic `bundlecancel`.
 
