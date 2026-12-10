@@ -454,7 +454,8 @@ fn a_long_poll_is_held_a_third_of_the_silence_deadline_and_reading_notices_is_he
     let t = api.bundle_template(&wire::TemplateRequest { payout: payout.clone(), ..Default::default() }).unwrap();
     let start = std::time::Instant::now();
     assert!(!api.wait_tasks(&t.longpollid, std::time::Duration::from_secs(60)));
-    assert!(start.elapsed() < std::time::Duration::from_secs(5), "held {:?}", start.elapsed());
+    // Held about a third of the 300 ms deadline (100 ms), not the 60 s asked for.
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "held {:?}", start.elapsed());
     let mid = api.with(|b, _| { let m = b.miners.values_mut().find(|m| m.info.payout == payout.0).unwrap(); m.last_seen_ms = 0; m.gone = true; m.info.id });
     api.notices(&payout, 0).unwrap();
     api.with(|b, now| {
@@ -496,6 +497,7 @@ fn a_prover_back_from_a_short_silence_is_offered_only_its_truly_free_slots() {
     // its card, may come back to it as well: that takes no new slot (the same card work, re-bound).
     assert!(ok(r.b.submit_proof(t0 + 30_000, mine[0].task, MinerId(5), testkit::prove(&mine[0], 64))));
     let got = r.b.pull(t0 + 30_001, MinerId(5), 8, &any);
+    assert!(got.iter().any(|a| a.task == mine[1].task), "its own task, still on its card, is offered back");
     let new: Vec<_> = got.iter().filter(|a| a.task != mine[1].task).collect();
     assert_eq!(new.len(), 1, "{:?}", got.iter().map(|a| (a.task, a.kind)).collect::<Vec<_>>());
     assert_eq!(r.b.miners[&MinerId(5)].busy.len(), 2);

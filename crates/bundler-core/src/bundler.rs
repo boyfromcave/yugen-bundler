@@ -120,8 +120,9 @@ pub struct Stats {
     pub speculative_issued: u64,
     pub reassigned: u64,
     pub leases_expired: u64,
-    /// Prover liveness: miners declared gone for silence, and the leases released with them (not
-    /// counted in `leases_expired`, and not toward any task's lease doubling).
+    /// Prover liveness: miners declared gone for silence while holding leases (a silent idle miner
+    /// is marked gone too but not counted here), and the leases released with them (not counted in
+    /// `leases_expired`, and not toward any task's lease doubling).
     pub miners_gone: u64,
     pub leases_released_silent: u64,
     /// Copies announced to a miner with no free slot (C-28 prepared jobs).
@@ -1798,10 +1799,13 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// - the lease is not `timed_out` (the task was not slow, so its next copy's lease does not
     ///   double, C-23);
     /// - the miner stays registered, so any later call brings it back with its registration;
-    /// - its card slots (`busy`, `busy_a`, a held early-Top slot) are kept: its card may still be
-    ///   proving those tasks, so a prover that was only cut off briefly is not handed a full new set
-    ///   on top of them. Each slot frees when its proof arrives or the released lease's original
-    ///   end passes ([`Self::free_silent_slots`]);
+    /// - its card slots (`busy`, `busy_a`) are kept: its card may still be proving those tasks, so
+    ///   a prover that was only cut off briefly is not handed a full new set on top of them. Each
+    ///   slot frees when its proof arrives or the released lease's original end passes
+    ///   ([`Self::free_silent_slots`]). This leaves a held early-Top slot (`reserved`) alone, but
+    ///   [`Self::void_desig`] frees it when its pair is voided: when the release voids a pair whose
+    ///   A member this miner held, or when the Internals verify while it is gone
+    ///   ([`Self::issue_early_top`]);
     /// - it is not counted `missed`: a relay or tunnel hiccup would otherwise rank down every
     ///   prover behind it.
     ///
@@ -2059,7 +2063,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         let mt = provers
             .iter()
             .cloned()
-            .filter(|(_, m, tid)| self.miners.get(m).is_some_and(|x| !x.gone && x.can(TaskKind::BTop) && (!hold || x.busy.contains(tid))))
+            .filter(|(_, m, tid)| self.miners.get(m).is_some_and(|x| !x.gone && now.saturating_sub(x.last_seen_ms) <= self.cfg.miner_gone_ms && x.can(TaskKind::BTop) && (!hold || x.busy.contains(tid))))
             .max_by_key(|(dl, m, _)| (*dl, Reverse(*m)))
             .map(|(_, m, _)| m);
         let (mt, ma) = if let Some(p) = puller {

@@ -192,13 +192,15 @@ reply), `getbundlenotices` (by `payout`), `submitbundlework` (by the prover in `
 A prover silent for longer than the deadline is treated as gone:
 
 - every lease it holds is released at once, except one whose proof has arrived and waits for its
-  verdict, and each is an `expired` notice to it; the tasks are queued again and the long-polls
-  woken;
+  verdict; the tasks are queued again and the long-polls woken. For each released lease the prover
+  gets an `expired` notice (section 3.4) when it next reads its notices: it MAY finish that task,
+  and its proof counts if it verifies first;
 - a lease released this way does not count toward its task's lease doubling (a copy that ran out
   on its own clock does), and the release is not counted against the prover's placement rank;
 - its card slots stay taken: a slot frees when that task's proof arrives or the released lease's
   original end passes, so a prover that was only cut off briefly is not given a full new set of
-  tasks on top of the ones its card is still proving;
+  tasks on top of the ones its card is still proving. A prover that drops a task on its `expired`
+  notice is therefore offered that much less until the released lease's original end;
 - it is offered no task until it is heard from again; any call brings it back with its
   registration.
 
