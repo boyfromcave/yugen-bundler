@@ -18,7 +18,9 @@ pub enum LivenessPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DispatchOrder {
     /// Cap merges in flight first, longest remaining chain first (Hu 1961); then fee class; then
-    /// sub-bundles before merges (leaf-first). The order as before the record.
+    /// sub-bundles before merges (leaf-first). The order as before the record, and the default
+    /// until a fast-testnet A/B on the pull path decides (`docs/dispatch-order.md`).
+    #[default]
     LeafFirst,
     /// Cap merges in flight first as in `LeafFirst`; then fee class; then the node nearest its root
     /// first (the deepest), a Top before an Internal (merge-first).
@@ -29,8 +31,8 @@ pub enum DispatchOrder {
     CapTreeFirst,
     /// As `CapTreeFirst`, but the trees one after another: the tree whose root was planned first
     /// (the earliest deadline) first, longest remaining chain first inside it; the rest as in
-    /// `LeafFirst` (deadline-aware). The default since the record.
-    #[default]
+    /// `LeafFirst` (deadline-aware). The record's recommendation, behind the option
+    /// (`yugen-bundlerd --dispatch-order deadline`) until the fast-testnet A/B.
     DeadlineAware,
 }
 
@@ -200,7 +202,7 @@ impl Default for Config {
             lease_kind_floor: true,
             prepared_max: 2,
             delivered_hold_blocks: 3,
-            dispatch_order: DispatchOrder::DeadlineAware,
+            dispatch_order: DispatchOrder::LeafFirst,
         }
     }
 }

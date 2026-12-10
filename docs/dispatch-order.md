@@ -129,17 +129,34 @@ What the table says:
 
 ## Recommendation
 
-**`DeadlineAware` (c)**, now the default (`Config::default()`, and `yugen-bundlerd`'s
-`--dispatch-order deadline`; `--dispatch-order leaf` restores the order before). It was never worse
-than (a) beyond noise in these runs: block-granular delivery tied or earlier, idle tied or lower,
-worst latency 8-61 % lower wherever trees overlap. One exception in the numbers: in the 450-prover
-stream the last transfer was mined one block later than (a) in one of three seeds (done 1,024
-against 999 s), while the median and worst latency were 11 % and 15 % lower.
+**`DeadlineAware` (c)**, shipped behind the option, not as the default: `yugen-bundlerd
+--dispatch-order deadline` turns it on; `LeafFirst` stays the default (`Config::default()`,
+`--dispatch-order leaf`). In these runs it was never worse than (a) beyond noise: block-granular
+delivery tied or earlier, idle tied or lower, worst latency 8-61 % lower wherever trees overlap. One
+exception in the numbers: in the 450-prover stream the last transfer was mined one block later than
+(a) in one of three seeds (done 1,024 against 999 s), while the median and worst latency were 11 %
+and 15 % lower.
 
-Pinned by `crates/bundler-core/tests/dispatch_order.rs`: the default is `DeadlineAware`; inside the
-cut's tree a regular merge goes before the tree's sub-bundle and both before a sub-bundle that
-arrived after the cut; outside a cap tree the order is leaf-first; each other order's behaviour on
-the same forest is pinned beside it.
+**Why not the default yet.** The simulator is about three times slower than the fast testnet on
+the same load: the 220-transfer burst takes about 1,300 s here on four one-slot push provers, and
+fast-testnet run 11 delivered it in 462 s on three real pull cards. The simulator's provers are not
+the deployment's (push, one slot, no overlap of fetch and proving), and the pull path is exactly
+where this record says the choice could reverse. So the default flips to `DeadlineAware` only after
+one fast-testnet A/B on the pull path (`--dispatch-order leaf` against `deadline`, the same load)
+shows it no slower to delivery or to the last transfer.
+
+Pinned by `crates/bundler-core/tests/dispatch_order.rs`:
+
+- the default is `LeafFirst`, and under it a regular merge in the cut's tree waits behind every
+  sub-bundle, including one that arrived after the cut;
+- `DeadlineAware`: inside the cut's tree the merge and the tree's sub-bundle go first (task ids
+  break the tie), then the sub-bundle outside it; with two cap trees, the one planned first goes
+  whole before the other (`CapTreeFirst` starts with the later, deeper tree); a cap that dies
+  (its unproven sub-bundle's transfers mined elsewhere) leaves its merge ordered leaf-first;
+- a higher fee class arriving after the cut: under `DeadlineAware` it waits behind the cut's tree
+  (named and pinned as today's behaviour of the option); under `LeafFirst` it goes first;
+- a task whose lease ran out goes out again before the tasks created after it, in every order;
+- outside a cap tree every order's behaviour on the same forest.
 
 The larger finding is not the order. With these task times a tree of 1,500 transfers is about 500
 nodes, 2,000 tasks and about 32,000 prover-seconds; 1,500 transfers a 75 s block needs about 430
@@ -151,9 +168,10 @@ planner change, outside this record.
 
 ## What would reverse it
 
-- Measurements on the fast testnet's pull path (`getbundletemplate`) showing (c) slower to
+- The pending fast-testnet A/B on the pull path (`getbundletemplate`) showing (c) slower to
   delivery or to the last transfer than (a) for the same load: the simulator's provers are push
-  provers, and a pull prover with one slot cannot take a pair by itself (`pull_ahead`).
+  provers, and a pull prover with one slot cannot take a pair by itself (`pull_ahead`). This is
+  the condition the default waits on.
 - A planner that cuts only what the provers can finish by the deadline: then the cut tree is the
   only tree, (c) and (c0) coincide, and the choice should be re-run.
 - A fee policy that wants a higher fee class arriving after a cut to overtake the cut's tree: (c)
@@ -164,7 +182,10 @@ planner change, outside this record.
 
 ## Limitations of the simulation
 
-- Push provers, one slot each, no network round trips; the deployment's provers pull.
+- Push provers, one slot each, no network round trips; the deployment's provers pull. The
+  simulator is about 3x slower than the fast testnet on the 220 burst (about 1,300 s against 462 s
+  in run 11 on three pull cards), so its absolute times are not the deployment's; only the
+  comparison between orders on the same model is used here.
 - Blocks exactly every 75 s; no competing pools, no reorganisations, one fee class.
 - Task times are fitted distributions around the fast testnet's medians and maxima, not resampled
   records; System B is one distribution at every depth.

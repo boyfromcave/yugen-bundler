@@ -6,7 +6,7 @@
 //!     yugen-bundlerd --node 127.0.0.1:18232 --node-auth user:pass --listen 127.0.0.1:18240 \
 //!         [--auth user:pass] [--b2verify <bin> --b2plan <dir> [--b2rate 2] [--b2serve 1] [--b2timeout-s 60] [--b2start-timeout-s 600] [--b2queue 4] [--b2workers N]] \
 //!         [--wallet-listen 0.0.0.0:18241 [--wallet-trust-forwarded] [--wallet-rate 2] [--wallet-burst 30] [--wallet-submit-cost 10] [--wallet-pending 4] [--wallet-inflight 16] [--wallet-body-max 3670016] [--wallet-check-timeout-s 60] [--wallet-binary] [--wallet-reserve [--reserve-ttl-s 60] [--reserve-max 1024] [--reserve-per-client 2]]] \
-//!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] [--dispatch-order deadline|leaf|merge|captree] \
+//!         [--no-deadline-cut] [--block-interval-ms 75000] [--deliver-margin-ms 10000] [--cap-flight-max 4] [--sub-wait-ms 10000] [--cap-max-wait-ms 45000] [--inline-deliver] [--dispatch-order leaf|deadline|merge|captree] \
 //!         [--no-system-a] [--max-bundle 4] [--sub-leaves 4] [--network 0|1|2] [--per-block 4] [--activation-height 4096] [--interval-ms 1000] [--work <dir>] [--checks 2] \
 //!         [--batch-checks 4] [--batch-check-timeout-s 60] [--batch-inflight 4] [--batch-max 128] [--batch-body-max 33554432] \
 //!         [--blob-dir <dir> [--blob-max-bytes 8589934592] [--intake-max-lag 4096]] [--defer-b [--b-checks 2] [--b-timeout-s 30] [--b-pending-max 1024]] \
@@ -111,8 +111,9 @@ fn main() {
         cap_max_wait_ms: num("cap-max-wait-ms", Config::default().cap_max_wait_ms),
         activation_height: activation,
         sub_leaves_max: num("sub-leaves", 4) as usize,
-        // The order tasks go to provers in (docs/dispatch-order.md); `leaf` restores the order before it.
-        dispatch_order: match get("dispatch-order", "deadline").as_str() {
+        // The order tasks go to provers in (docs/dispatch-order.md): `leaf`, the default, or
+        // `deadline`, the record's recommendation pending the fast-testnet A/B on the pull path.
+        dispatch_order: match get("dispatch-order", "leaf").as_str() {
             "deadline" => bundler_core::DispatchOrder::DeadlineAware,
             "leaf" => bundler_core::DispatchOrder::LeafFirst,
             "merge" => bundler_core::DispatchOrder::MergeFirst,
