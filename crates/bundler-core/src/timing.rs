@@ -60,6 +60,13 @@ pub fn kind_label(k: TaskKind, depth: u8) -> String {
     format!("{k}/d{depth}")
 }
 
+/// A prover's payout script as the log names it: the first 4 bytes of its SHA-256, in hex (the
+/// script itself is long and shares its template prefix with every other).
+pub fn payout_id(script: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(script)[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Default)]
 pub struct TimingLog {
     lines: Vec<String>,
@@ -67,6 +74,9 @@ pub struct TimingLog {
     proof_lines: usize,
     other_lines: usize,
     expired: u64,
+    released_silent: u64,
+    miners_gone: u64,
+    requeue_wakes: u64,
     dropped: u64,
 }
 
@@ -83,8 +93,9 @@ impl TimingLog {
         std::mem::take(&mut self.lines)
     }
 
-    /// One proof's verdict. `cap`: the node is in a cap tree (the critical path), always logged.
-    pub fn proof(&mut self, kind: TaskKind, depth: u8, cap: bool, ok: bool, t: ProofTiming) {
+    /// One proof's verdict from prover `miner`. `cap`: the node is in a cap tree (the critical
+    /// path), always logged.
+    pub fn proof(&mut self, miner: u32, kind: TaskKind, depth: u8, cap: bool, ok: bool, t: ProofTiming) {
         let label = kind_label(kind, depth);
         let s = self.by_kind.entry(label.clone()).or_default();
         s.n += 1;
@@ -104,7 +115,7 @@ impl TimingLog {
                 self.proof_lines += 1;
             }
             self.line(format!(
-                "timing proof kind={label}{} prove_ms={} recv_to_checked_ms={} worker_wait_ms={} check_ms={} verdict={}",
+                "timing proof miner={miner} kind={label}{} prove_ms={} recv_to_checked_ms={} worker_wait_ms={} check_ms={} verdict={}",
                 if cap { " cap" } else { "" },
                 opt(t.prove_ms),
                 opt(t.to_checked_ms),
@@ -115,8 +126,26 @@ impl TimingLog {
         }
     }
 
-    pub fn lease_expired(&mut self) {
+    /// A lease of `miner` ran out without its proof: `held_ms` from grant to expiry, `lease_ms` the
+    /// lease it was given. Logged within the block's [`OTHER_LINES_PER_BLOCK`]; always counted.
+    pub fn lease_expired(&mut self, miner: u32, kind: TaskKind, depth: u8, held_ms: Ms, lease_ms: Ms) {
         self.expired += 1;
+        if self.other_lines < OTHER_LINES_PER_BLOCK {
+            self.other_lines += 1;
+            self.line(format!("timing lease_expired miner={miner} kind={} held_ms={held_ms} lease_ms={lease_ms}", kind_label(kind, depth)));
+        }
+    }
+
+    /// Prover liveness: one silent prover marked gone, with the leases released from it (counted
+    /// in the block line; the line itself is the caller's).
+    pub fn miner_gone(&mut self, leases: u64) {
+        self.miners_gone += 1;
+        self.released_silent += leases;
+    }
+
+    /// A task re-queued (a wake of the long-poll), counted in the block line only.
+    pub fn requeue_wake(&mut self) {
+        self.requeue_wakes += 1;
     }
 
     /// The per-block summary (called when a block connects); resets the block's counters.
@@ -133,12 +162,18 @@ impl TimingLog {
                 p50_max(&mut s.check)
             ));
         }
-        if self.expired > 0 || self.dropped > 0 {
+        if self.expired > 0 || self.released_silent > 0 || self.miners_gone > 0 || self.requeue_wakes > 0 || self.dropped > 0 {
             let d = std::mem::take(&mut self.dropped);
-            self.line(format!("timing block={height} leases_expired={} lines_dropped_undrained={d}", self.expired));
+            self.line(format!(
+                "timing block={height} leases_expired={} leases_released_silent={} miners_gone={} requeue_wakes={} lines_dropped_undrained={d}",
+                self.expired, self.released_silent, self.miners_gone, self.requeue_wakes
+            ));
         }
         self.proof_lines = 0;
         self.other_lines = 0;
         self.expired = 0;
+        self.released_silent = 0;
+        self.miners_gone = 0;
+        self.requeue_wakes = 0;
     }
 }

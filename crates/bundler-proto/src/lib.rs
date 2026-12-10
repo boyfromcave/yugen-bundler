@@ -43,6 +43,12 @@ pub trait BundlerApi: Send + Sync + 'static {
         reqs.into_iter().map(|r| self.submit_transfer(r)).collect()
     }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError>;
+    /// The optional `stage` and `cut_at_ms` of a `gettransferstatus` answer (contract §2.2); the
+    /// server adds them to a `pending` or `in-bundle-candidate` answer only. `None`: not known.
+    fn transfer_stage(&self, nf1: &Hash32) -> Option<TransferStage> {
+        let _ = nf1;
+        None
+    }
     /// Lease up to `max_tasks` ready tasks to `payout`, written for it.
     fn bundle_template(&self, req: &TemplateRequest) -> Result<BundleTemplate, ApiError>;
     /// The current long-poll id of the ready-task set.

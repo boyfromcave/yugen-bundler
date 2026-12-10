@@ -163,6 +163,17 @@ does the transfer enter the bundler's pool (and any sub-bundle); if they fail it
 `{"status":"dropped","reason":"bad-proof"}` and its bytes are refused `bad-proof` from then on. The
 open wallet listener (§2.3a) never admits first.
 
+**Progress** (optional, diagnostic): a `pending` or `in-bundle-candidate` answer for a transfer the
+bundler holds also carries `stage`, and `cut_at_ms` once it is cut:
+`{"status":"pending","stage":"cut","cut_at_ms":1765280000000}`. `stage` is `admitted` (held, in no
+node of the tree yet), `proving` (in a node of the tree, not under a planned cap), `cut` (under a
+cap merge planned for a block deadline or by a cap trigger, or under an idle drain merge) or `delivered` (its root is in the
+node's mempool, not mined yet). `cut_at_ms` is when the tree's topmost cap was planned (a tree reused by a later plan keeps
+its first time), in the bundler's Unix
+milliseconds. `status` is unchanged by them and remains the answer to act on; a wallet that reads
+only `status` sees what it saw before. Neither field appears on `mined`, `dropped` or `unknown`, nor
+while admit first is still verifying the transfer.
+
 ### 2.3 What it replaces
 `sendrawtransaction` keeps taking leaf transactions (the wallet's fallback, decision record
 yugen-bundler-first rule 5); a bundle-only transfer is not a transaction (spec §7.2, §7.9 rule 1)

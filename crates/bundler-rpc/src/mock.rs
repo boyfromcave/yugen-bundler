@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct State {
     transfers: HashMap<Hash32, TransferStatus>,
+    stages: HashMap<Hash32, TransferStage>,
     ready: VecDeque<BundleTask>,
     leased: HashMap<String, BundleTask>,
     done: HashSet<String>,
@@ -50,6 +51,9 @@ impl MockApi {
     pub fn set_status(&self, nf1: Hash32, st: TransferStatus) {
         self.state.lock().unwrap().transfers.insert(nf1, st);
     }
+    pub fn set_stage(&self, nf1: Hash32, st: TransferStage) {
+        self.state.lock().unwrap().stages.insert(nf1, st);
+    }
     pub fn set_candidate(&self, c: CandidateBundle) {
         self.state.lock().unwrap().candidate = Some(c);
     }
@@ -84,6 +88,9 @@ impl BundlerApi for MockApi {
 
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         Ok(self.state.lock().unwrap().transfers.get(nf1).cloned().unwrap_or(TransferStatus::Unknown))
+    }
+    fn transfer_stage(&self, nf1: &Hash32) -> Option<TransferStage> {
+        self.state.lock().unwrap().stages.get(nf1).copied()
     }
 
     /// The mock's cheap checks: a record of at least 32 bytes is the `nf_1` a transaction starting

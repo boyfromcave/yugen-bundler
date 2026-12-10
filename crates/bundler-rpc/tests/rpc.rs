@@ -99,7 +99,15 @@ fn wallet_calls() {
     assert_eq!(call2(&a, "submittransfer", short)["error"]["code"], codes::INVALID_PARAMS);
     // Status.
     assert_eq!(ok(call2(&a, "gettransferstatus", json!([h(0x21).to_string()]))), json!({"status":"pending"}));
+    // The optional progress fields sit beside `status` (contract §2.2), which keeps its value.
+    api.set_stage(h(0x21), TransferStage { stage: Stage::Cut, cut_at_ms: Some(1234) });
+    assert_eq!(ok(call2(&a, "gettransferstatus", json!([h(0x21).to_string()]))), json!({"status":"pending","stage":"cut","cut_at_ms":1234}));
+    api.set_status(h(0x21), TransferStatus::InBundleCandidate);
+    api.set_stage(h(0x21), TransferStage { stage: Stage::Proving, cut_at_ms: None });
+    assert_eq!(ok(call2(&a, "gettransferstatus", json!([h(0x21).to_string()]))), json!({"status":"in-bundle-candidate","stage":"proving"}));
     api.set_status(h(0x21), TransferStatus::Mined { height: 77, txid: h(5) });
+    // Not on a final answer.
+    assert!(ok(call2(&a, "gettransferstatus", json!({"nf1": h(0x21).to_string()}))).get("stage").is_none());
     assert_eq!(ok(call2(&a, "gettransferstatus", json!({"nf1": h(0x21).to_string()})))["height"], 77);
     assert_eq!(ok(call2(&a, "gettransferstatus", json!([h(0x99).to_string()]))), json!({"status":"unknown"}));
     assert_eq!(call2(&a, "gettransferstatus", json!(["abcd"]))["error"]["code"], codes::INVALID_PARAMS);
