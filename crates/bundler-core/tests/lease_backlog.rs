@@ -216,3 +216,30 @@ fn a_copy_leased_again_to_the_same_prover_has_an_id_of_its_own() {
     let old_form = second.task_id.rsplit_once('.').unwrap().0.to_string();
     assert!(api.bundle_inputs(&old_form).is_ok());
 }
+
+/// A prover whose leases ran out and whose copies it dropped is not shut out: once another prover's
+/// copy of each task verifies, the expired copies' slots free and it is leased work again.
+#[test]
+fn a_prover_whose_leases_ran_out_is_leased_again_once_the_tasks_are_done_elsewhere() {
+    static NOW: AtomicU64 = AtomicU64::new(1_000);
+    let api = api_with(64, || NOW.load(Ordering::SeqCst));
+    let slow = wire::TemplateRequest { payout: Bytes(testkit::script(1)), max_tasks: Some(8), ..Default::default() };
+    let held = api.bundle_template(&slow).unwrap().tasks;
+    assert!(!held.is_empty());
+    let end = held.iter().map(|t| t.lease.deadline_ms).max().unwrap();
+    NOW.store(end + 1, Ordering::SeqCst);
+    api.tick();
+    // Another prover takes and proves every copy that went back out.
+    let other = wire::TemplateRequest { payout: Bytes(testkit::script(2)), max_tasks: Some(64), slots: Some(u8::MAX), ..Default::default() };
+    let task_of = |id: &str| id.split('.').next().unwrap().to_string();
+    let mine: Vec<String> = held.iter().map(|t| task_of(&t.task_id)).collect();
+    for t in api.bundle_template(&other).unwrap().tasks.iter().filter(|t| mine.contains(&task_of(&t.task_id))) {
+        let proof = MockVerifier::task_proof(task_kind(t), &t.statement.digest.0, 70);
+        api.submit_work(wire::SubmitWork { task_id: t.task_id.clone(), proof: Some(Bytes(proof)), proof_url: None, proof_sha256: None, latency: None }).unwrap();
+    }
+    let again = api.bundle_template(&slow).unwrap().tasks;
+    assert!(!again.is_empty(), "the slow prover is leased work again");
+    let busy = api.with(|b, _| b.miners.values().find(|m| m.info.payout == testkit::script(1)).map(|m| m.busy.len()).unwrap());
+    let (s, _, _) = Config::default().undeclared_slots;
+    assert!(busy <= s as usize + Config::default().prepared_max as usize);
+}

@@ -20,6 +20,11 @@ start now:
 - **The rest waits in the bundler**, in the dispatch order, where any prover with a free slot takes
   it. A task re-queued by an expiry, a silence release or a refusal is taken by the first free
   prover, not by one with a backlog.
+- **A copy that ran out keeps its slot** until a copy of the task verifies (the task is done and
+  every copy released) or its pair is voided, about one lease later: the card may still be proving
+  it, and freeing the slot at once would lease the card past what it can start. A prover that
+  dropped it is leased work again then (test
+  `a_prover_whose_leases_ran_out_is_leased_again_once_the_tasks_are_done_elsewhere`).
 - **A pair** (A and Top) goes to one pulling prover when its free slots and its room ahead make
   two; free slots alone are not required, or a reissued pair would wait for a nearly idle prover.
 
