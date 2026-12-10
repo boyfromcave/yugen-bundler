@@ -223,6 +223,31 @@ operator turns the rule off with `--miner-silence-ms 0`.
 
 `yugen-bundlerd --miner-silence-ms N` sets the deadline (default 60,000 ms).
 
+**What the operator sees.** The daemon prints one `config` line at start-up with the effective
+`predict_a_ms`, `predict_b_internal_ms`, `predict_b_top_ms`, `dispatch_order`, `miner_silence_ms`,
+`miner_gone_ms`, `lease_permille` and `deadline_cut`. A prover is named in the log by `miner`, the
+bundler's number for it, and `payout_id`, the first 4 bytes of the SHA-256 of its payout script in
+hex; the `liveness new` line, once per prover, ties the two together. The liveness lines:
+
+```
+liveness new miner=1073741825 payout_id=1a2b3c4d push=false
+liveness gone miner=1073741825 payout_id=1a2b3c4d silent_ms=60412 leases_released=3 kinds=a/d0:1,b-int/d0:2
+liveness back miner=1073741825 silent_ms=81230
+timing lease_expired miner=1073741826 kind=b-top/d1 held_ms=5401 lease_ms=5400
+timing proof miner=1073741826 kind=b-int/d1 prove_ms=2210 recv_to_checked_ms=40 worker_wait_ms=0 check_ms=38 verdict=accept
+timing block=3101000 leases_expired=1 leases_released_silent=3 miners_gone=1 requeue_wakes=9 lines_dropped_undrained=0
+```
+
+`liveness gone` is one line per prover found silent past the deadline (`leases_released=0` for an
+idle one); `kinds` counts the released leases by kind and depth. `miner_gone_ms` (default 30 s)
+only stops new work to a push prover unseen that long; it marks nothing and has no line of its
+own. Re-queues (each a long-poll wake) are counted in the block line, not logged one by one. The
+block line comes once per connected block when any of its counts is not zero; `miners_gone` counts
+provers that held leases. The same totals since start are in the core's `Stats` (`leases_expired`,
+`leases_released_silent`, `miners_gone`, `requeue_wakes`). `timing proof` lines are sampled (at most
+64 a block beyond cap nodes and rejections, `timing.rs`), `timing lease_expired` lines are capped
+with the rejections at 128 a block; the block line counts every one.
+
 ## 4. Proof bytes
 
 ### 4.1 System A

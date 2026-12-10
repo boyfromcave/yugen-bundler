@@ -103,3 +103,28 @@ pub enum TransferStatus {
     Mined { height: u32, txid: Hash32 },
     Dropped { reason: DropReason },
 }
+
+/// Where a held transfer is on its way to a bundle (contract §2.2, optional fields of a `pending` or
+/// `in-bundle-candidate` answer). Diagnostic only: `status` is the answer a wallet acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    /// Held, in no node of the tree yet.
+    Admitted,
+    /// In a node of the tree (its proofs under way, or proven and waiting), not under a planned cap.
+    Proving,
+    /// Under a planned cap merge: the cut toward a block deadline, or a cap trigger.
+    Cut,
+    /// Its root was delivered to the node and is not mined yet.
+    Delivered,
+}
+
+/// The optional progress fields of a `gettransferstatus` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferStage {
+    pub stage: Stage,
+    /// When the cap that took it was planned, in the bundler's Unix milliseconds (`cut` and
+    /// `delivered` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_at_ms: Option<u64>,
+}

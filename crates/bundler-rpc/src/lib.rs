@@ -6,7 +6,7 @@
 
 pub mod mock;
 
-use bundler_proto::{codes, limits, ApiError, BundlerApi, Hash32, SubmitTransfer, SubmitWork, TaskKind, TemplateRequest};
+use bundler_proto::{codes, limits, ApiError, BundlerApi, Hash32, SubmitTransfer, SubmitWork, TaskKind, TemplateRequest, TransferStatus};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1302,7 +1302,16 @@ pub fn dispatch(api: &dyn BundlerApi, cfg: &Config, method: &str, params: Value)
         "gettransferstatus" => {
             let s = string_arg(params, "nf1")?;
             let nf1 = Hash32::parse(&s).ok_or_else(|| bad("nf1: expected 32 bytes of hex"))?;
-            to_value(api.transfer_status(&nf1)?)
+            let st = api.transfer_status(&nf1)?;
+            let held = matches!(st, TransferStatus::Pending { .. } | TransferStatus::InBundleCandidate);
+            let mut v = to_value(st)?;
+            // Optional progress fields (contract §2.2): added beside `status`, never in its place.
+            if let (true, Some(s), Value::Object(o)) = (held, api.transfer_stage(&nf1), &mut v) {
+                if let Ok(Value::Object(extra)) = serde_json::to_value(s) {
+                    o.extend(extra);
+                }
+            }
+            Ok(v)
         }
         "getbundletemplate" => {
             let req = template_request(params)?;

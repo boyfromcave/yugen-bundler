@@ -221,3 +221,20 @@ impl Default for Config {
         }
     }
 }
+
+impl Config {
+    /// The effective liveness, lease and dispatch settings, one line for the daemon to print at
+    /// start-up (the names are the `yugen-bundlerd` options').
+    pub fn startup_line(&self) -> String {
+        let order = match self.dispatch_order {
+            DispatchOrder::LeafFirst => "leaf",
+            DispatchOrder::MergeFirst => "merge",
+            DispatchOrder::CapTreeFirst => "captree",
+            DispatchOrder::DeadlineAware => "deadline",
+        };
+        format!(
+            "config predict_a_ms={} predict_b_internal_ms={} predict_b_top_ms={} dispatch_order={order} miner_silence_ms={} miner_gone_ms={} lease_permille={} deadline_cut={}",
+            self.predicted.a_ms, self.predicted.b_internal_ms, self.predicted.b_top_ms, self.miner_silence_ms, self.miner_gone_ms, self.lease_permille, self.deadline_cut
+        )
+    }
+}

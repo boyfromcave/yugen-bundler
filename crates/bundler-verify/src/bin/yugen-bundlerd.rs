@@ -134,6 +134,7 @@ fn main() {
         },
         ..Config::default()
     };
+    eprintln!("{}", cfg.startup_line());
     let core = Bundler::new(cfg, VerifierRef(v.clone()));
     let mut api = CoreApi::new(core).with_pool(pool);
     // The arrival path (docs/arrival-path.md §3): with --blob-dir, checked transfers' wallet proofs

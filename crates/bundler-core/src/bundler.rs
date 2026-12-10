@@ -125,6 +125,8 @@ pub struct Stats {
     /// `leases_expired`, and not toward any task's lease doubling).
     pub miners_gone: u64,
     pub leases_released_silent: u64,
+    /// Tasks put back in the ready set, each a wake of the long-poll (`requeue`).
+    pub requeue_wakes: u64,
     /// Copies announced to a miner with no free slot (C-28 prepared jobs).
     pub prepared_issued: u64,
     pub late_accepted: u64,
@@ -910,6 +912,28 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         }
     }
 
+    /// Where a held transfer is on its way to a bundle (contract §2.2 `stage`); `None` when it is not
+    /// held. Walks from its sub-bundle to its root: the lowest cap merge above it names the cut.
+    pub fn stage(&self, nf1: &Nf) -> Option<TransferStage> {
+        let e = self.mempool.entries.get(nf1)?;
+        let EntryState::Covered(mut id) = e.state else { return Some(TransferStage::Admitted) };
+        let mut cut = None;
+        loop {
+            let n = self.nodes.get(&id)?;
+            if cut.is_none() && n.is_cap() {
+                cut = Some(n.created_ms);
+            }
+            if self.delivered.contains_key(&id) {
+                return Some(TransferStage::Delivered { cut_at_ms: cut });
+            }
+            match n.parent {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        Some(cut.map_or(TransferStage::Proving, |cut_at_ms| TransferStage::Cut { cut_at_ms }))
+    }
+
     // ----------------------------------------------------------------- miners
 
     pub fn register_miner(&mut self, now: Ms, info: MinerInfo) -> bool {
@@ -920,11 +944,15 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         let id = info.id;
         match self.miners.get_mut(&id) {
             Some(m) => {
+                if m.gone {
+                    self.timing.line(format!("liveness back miner={} silent_ms={}", id.0, now.saturating_sub(m.last_seen_ms)));
+                }
                 m.info = info;
                 m.last_seen_ms = now;
                 m.gone = false;
             }
             None => {
+                self.timing.line(format!("liveness new miner={} payout_id={} push={}", id.0, crate::timing::payout_id(&info.payout), info.push));
                 self.miners.insert(id, Miner { info, times, last_seen_ms: now, last_assigned_ms: 0, busy: BTreeSet::new(), busy_a: BTreeSet::new(), reserved: 0, missed: 0, done: 0, invalid: 0, gone: false });
             }
         }
@@ -936,9 +964,11 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// Any exchange with a miner, with the relay's measurement of its round trip (§0b).
     pub fn miner_seen(&mut self, now: Ms, id: MinerId, rtt_ms: Option<Ms>) {
         if let Some(m) = self.miners.get_mut(&id) {
+            let silent_ms = now.saturating_sub(m.last_seen_ms);
             m.last_seen_ms = now;
             if m.gone {
                 // Back: its deadline counts again.
+                self.timing.line(format!("liveness back miner={} silent_ms={silent_ms}", id.0));
                 m.gone = false;
                 self.silence_due = self.silence_due.min(now + self.cfg.miner_silence_ms + 1);
             }
@@ -1770,11 +1800,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             let mut voids = Vec::new();
             let t = self.tasks.get_mut(&id).unwrap();
             let node = t.node;
+            let (kind, depth) = (t.kind, self.nodes.get(&node).map_or(0, |n| n.depth));
             for l in t.leases.iter_mut().filter(|l| !l.expired && !l.released && Self::lease_end(l) <= now) {
                 l.expired = true;
                 l.timed_out = true;
                 self.stats.leases_expired += 1;
-                self.timing.lease_expired();
+                self.timing.lease_expired(l.miner.0, kind, depth, now.saturating_sub(l.issued_ms), Self::lease_end(l).saturating_sub(l.issued_ms));
                 self.notices.push(Notice { task: id, miner: l.miner, kind: NoticeKind::Expired });
                 if let Some(m) = self.miners.get_mut(&l.miner) {
                     m.missed += 1;
@@ -1834,10 +1865,14 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 self.stats.miners_gone += 1;
             }
         }
+        // Observability only: the leases released from each silent miner, by kind.
+        let mut released: BTreeMap<MinerId, BTreeMap<String, u64>> = BTreeMap::new();
         for t in held {
             let mut voids = Vec::new();
             let task = self.tasks.get_mut(&t).unwrap();
+            let label = crate::timing::kind_label(task.kind, self.nodes.get(&task.node).map_or(0, |n| n.depth));
             for l in task.leases.iter_mut().filter(|l| live(l)) {
+                *released.entry(l.miner).or_default().entry(label.clone()).or_default() += 1;
                 l.released = true;
                 l.expired = true;
                 self.stats.leases_released_silent += 1;
@@ -1855,6 +1890,21 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 self.refresh_pair(node);
             } else if task.state == TaskState::Ready && task.active() == 0 {
                 self.requeue(t);
+            }
+        }
+        for id in &silent {
+            let m = &self.miners[id];
+            let kinds = released.get(id);
+            let n: u64 = kinds.map_or(0, |k| k.values().sum());
+            let list = kinds.map_or("-".into(), |k| k.iter().map(|(l, c)| format!("{l}:{c}")).collect::<Vec<_>>().join(","));
+            self.timing.line(format!(
+                "liveness gone miner={} payout_id={} silent_ms={} leases_released={n} kinds={list}",
+                id.0,
+                crate::timing::payout_id(&m.info.payout),
+                now.saturating_sub(m.last_seen_ms)
+            ));
+            if holders.contains(id) {
+                self.timing.miner_gone(n);
             }
         }
     }
@@ -2731,7 +2781,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             worker_wait_ms,
             check_ms,
         };
-        self.timing.proof(kind, depth, cap, ok, timing);
+        self.timing.proof(lease.map_or(u32::MAX, |l| l.miner.0), kind, depth, cap, ok, timing);
     }
 
     fn proof_precheck(&mut self, tid: TaskId, mid: MinerId) -> Result<(usize, B32, TaskKind, Option<u32>), WorkResult> {
@@ -2874,6 +2924,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.leased.remove(&tid);
         if self.ready.insert(tid) {
             self.jobs_seq += 1;
+            self.stats.requeue_wakes += 1;
+            self.timing.requeue_wake();
         }
     }
 

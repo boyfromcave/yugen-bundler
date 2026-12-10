@@ -65,6 +65,19 @@ pub enum TransferStatus {
     Dropped(DropReason),
 }
 
+/// Where a held transfer is on its way to a bundle (`Bundler::stage`; contract §2.2 `stage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferStage {
+    /// Held, in no node of the tree yet.
+    Admitted,
+    /// In a node of the tree, not under a planned cap.
+    Proving,
+    /// Under a planned cap merge, planned at `cut_at_ms`.
+    Cut { cut_at_ms: Ms },
+    /// Its root was delivered to the node and is not mined yet.
+    Delivered { cut_at_ms: Option<Ms> },
+}
+
 /// The kinds of task a node of the tree is proved by (docs/task-protocol.md §1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TaskKind {

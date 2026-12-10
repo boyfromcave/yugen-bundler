@@ -337,6 +337,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
         }
         Ok(core)
     }
+    fn transfer_stage(&self, nf1: &Hash32) -> Option<bundler_proto::TransferStage> {
+        self.api.transfer_stage(nf1)
+    }
     fn bundle_template(&self, r: &TemplateRequest) -> Result<BundleTemplate, ApiError> {
         self.api.bundle_template(r)
     }
@@ -383,6 +386,9 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static, N: NodeRpc + Send + Sync 
     }
     fn transfer_status(&self, nf1: &Hash32) -> Result<TransferStatus, ApiError> {
         self.0.transfer_status(nf1)
+    }
+    fn transfer_stage(&self, nf1: &Hash32) -> Option<bundler_proto::TransferStage> {
+        self.0.transfer_stage(nf1)
     }
     fn reserve_check(&self, route: Route, record: &[u8], proof_len: [u64; 2]) -> Result<Hash32, (Option<Hash32>, TransferRefusal)> {
         self.0.reserve_check(route, record, proof_len)

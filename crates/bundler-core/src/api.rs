@@ -557,6 +557,15 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> BundlerApi for CoreApi<V>
         }
     }
 
+    fn transfer_stage(&self, nf1: &Hash32) -> Option<wire::TransferStage> {
+        Some(match self.with(|b, _| b.stage(&nf1.0))? {
+            TransferStage::Admitted => wire::TransferStage { stage: wire::Stage::Admitted, cut_at_ms: None },
+            TransferStage::Proving => wire::TransferStage { stage: wire::Stage::Proving, cut_at_ms: None },
+            TransferStage::Cut { cut_at_ms } => wire::TransferStage { stage: wire::Stage::Cut, cut_at_ms: Some(cut_at_ms) },
+            TransferStage::Delivered { cut_at_ms } => wire::TransferStage { stage: wire::Stage::Delivered, cut_at_ms },
+        })
+    }
+
     fn transfer_status(&self, nf1: &Hash32) -> Result<wire::TransferStatus, ApiError> {
         let (status, txid) = self.with(|b, _| (b.status(&nf1.0), b.mempool.mined_txid.get(&nf1.0).copied()));
         Ok(match status {
