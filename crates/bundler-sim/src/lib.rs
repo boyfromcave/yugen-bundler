@@ -1,6 +1,7 @@
 //! bundler-sim: a seeded, deterministic discrete-event simulation of the Yugen bundler
 //! (`bundler-core`) with mock proofs. See `docs/sim.md` for the model.
 
+pub mod dispatch;
 pub mod samples;
 pub mod sim;
 

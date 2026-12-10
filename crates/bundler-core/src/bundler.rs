@@ -2,7 +2,7 @@
 //! Every call takes the caller's clock; nothing here sleeps, spawns or reads a socket.
 
 use crate::chain::{BlockInfo, ChainState};
-use crate::config::{Config, LivenessPolicy, TaskTimes};
+use crate::config::{Config, DispatchOrder, LivenessPolicy, TaskTimes};
 use crate::mempool::{Admit, Announcement, EntryState, Mempool, Submission, SubmitResult};
 use crate::node::*;
 use crate::statement::{self, BundleLeaf, Cells, Half, Records};
@@ -1664,8 +1664,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         n.is_cap() && n.in_flight()
     }
 
-    /// The order ready tasks are issued in: tasks under a pending cap first, longest remaining
-    /// chain first (Hu 1961); then by class, then by the estimated chain above the node.
+    /// The order ready tasks are issued in (`Config::dispatch_order`, `docs/dispatch-order.md`).
+    /// `LeafFirst`, the default: tasks under a pending cap first, longest remaining chain first
+    /// (Hu 1961); then by class, then by the estimated chain above the node (sub-bundles first).
+    /// `DeadlineAware`: every task of a tree a cap in flight is planned over first, the tree planned
+    /// first (the earliest deadline) first, the longest chain to its root inside it.
+    /// The task id breaks ties, so a task re-queued after its lease ran out keeps its place.
     fn priority(&self, t: &Task) -> (u8, Reverse<Ms>, Reverse<u8>, Reverse<u8>, TaskId) {
         let n = &self.nodes[&t.node];
         let p = &self.cfg.predicted;
@@ -1673,11 +1677,65 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             TaskKind::BTop => p.b_top_ms,
             _ => p.b_internal_ms + p.b_top_ms,
         };
-        if self.critical(n) {
-            (0, Reverse(n.remaining_ms + within), Reverse(0), Reverse(0), t.id)
-        } else {
-            let height = 2 * (params::BUNDLE_DEPTH_MAX - n.depth) + if t.kind == TaskKind::BTop { 1 } else { 2 };
-            (1, Reverse(0), Reverse(n.class), Reverse(height), t.id)
+        if self.cfg.dispatch_order == DispatchOrder::DeadlineAware {
+            if let Some((planned, levels)) = self.cap_tree_of(n) {
+                // "Longest chain" counts merge levels from this node up to the tree's root, two
+                // proofs a level (an Internal before its node's Top), not predicted times.
+                let chain = 2 * levels + if t.kind == TaskKind::BTop { 0 } else { 1 };
+                // Earliest planned root first. The slot is a `Reverse` for the other orders (largest
+                // remaining chain first), so `Ms::MAX - planned` there sorts as `planned` ascending.
+                return (0, Reverse(Ms::MAX - planned), Reverse(chain), Reverse(0), t.id);
+            }
+        }
+        // In `DeadlineAware` mode a critical node always has a cap tree (itself), so it returned above:
+        // the `critical` arm below is unreachable there and only orders `LeafFirst` and `MergeFirst`.
+        let pending = match self.cfg.dispatch_order {
+            DispatchOrder::CapTreeFirst => self.cap_tree_remaining(n),
+            _ => self.critical(n).then_some(n.remaining_ms),
+        };
+        if let Some(rem) = pending {
+            return (0, Reverse(rem + within), Reverse(0), Reverse(0), t.id);
+        }
+        let top = t.kind == TaskKind::BTop;
+        match self.cfg.dispatch_order {
+            DispatchOrder::MergeFirst => (1, Reverse(0), Reverse(n.class), Reverse(2 * n.depth + top as u8), t.id),
+            _ => {
+                let height = 2 * (params::BUNDLE_DEPTH_MAX - n.depth) + if top { 1 } else { 2 };
+                (1, Reverse(0), Reverse(n.class), Reverse(height), t.id)
+            }
+        }
+    }
+
+    /// `DeadlineAware`: when a cap merge in flight is this node or above it, when the tree's root
+    /// was planned and the merge levels from this node up to it. `planned` is the topmost
+    /// ancestor's `created_ms` (the cut's or trigger's cap root, made at the plan), not the nearest
+    /// cap's: every cap merge of one plan is made at the same time, and a tree reused from an
+    /// earlier plan (`cap_memo`) keeps its older time, which is its earlier deadline.
+    fn cap_tree_of(&self, n: &BNode) -> Option<(Ms, u8)> {
+        let (mut x, mut levels, mut capped) = (n, 0u8, false);
+        loop {
+            capped |= self.critical(x);
+            match x.parent.and_then(|p| self.nodes.get(&p)) {
+                Some(p) => {
+                    x = p;
+                    levels += 1;
+                }
+                None => return capped.then_some((x.created_ms, levels)),
+            }
+        }
+    }
+
+    /// `CapTreeFirst`: the predicted chain from this node's completion to its cap root's, when a cap
+    /// merge in flight is this node or above it (one merge level a step up to the nearest one).
+    fn cap_tree_remaining(&self, n: &BNode) -> Option<Ms> {
+        let step = self.cfg.predicted.b_internal_ms + self.cfg.predicted.b_top_ms + 2 * self.cfg.handoff_ms;
+        let (mut x, mut levels) = (n, 0);
+        loop {
+            if self.critical(x) {
+                return Some(x.remaining_ms + levels * step);
+            }
+            x = self.nodes.get(&x.parent?)?;
+            levels += 1;
         }
     }
 

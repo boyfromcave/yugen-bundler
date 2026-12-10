@@ -32,7 +32,7 @@ pub mod vpool;
 
 pub use bundler::{Bundler, Candidate, Notice, NoticeKind, PendingProof, CapTrigger, Event, Stats, WorkRefusal, WorkResult};
 pub use chain::{AppliedTransfer, BlockInfo, ChainState};
-pub use config::{Config, LivenessPolicy, TaskTimes};
+pub use config::{Config, DispatchOrder, LivenessPolicy, TaskTimes};
 pub use mempool::{Admit, Announcement, HeldProofs, Refusal, StoredProofs, Submission, SubmitResult, TransferRecord, WalletProofs};
 pub use node::{Assignment, FirstIdle, LatencyAware, MergeKind, MinerInfo, MinerView, Placement, TaskView};
 pub use types::*;
