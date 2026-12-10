@@ -33,4 +33,5 @@ To simulate a real prover, write its measured records in the same line format
 ## Modes
 
 See the header of `crates/bundler-sim/src/main.rs`: `burst`, `needed`, `stats`, `steady`,
-`autoscale`, `gen-samples`. Run the tests in release: `cargo test --release -p bundler-sim`.
+`autoscale`, `gen-samples`, `dispatch` (the dispatch-order study, `src/dispatch.rs`,
+`docs/dispatch-order.md`: its own model, fast-testnet task-time distributions instead of a samples file). Run the tests in release: `cargo test --release -p bundler-sim`.

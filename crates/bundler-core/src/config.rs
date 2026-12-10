@@ -12,6 +12,28 @@ pub enum LivenessPolicy {
     DeadOnAnyApplied,
 }
 
+/// The order ready tasks are handed to provers in, by push placement and by `getbundletemplate`
+/// alike (`Bundler::priority`; decision record `docs/dispatch-order.md`). Fee class stays the first
+/// key outside a cap tree in every order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchOrder {
+    /// Cap merges in flight first, longest remaining chain first (Hu 1961); then fee class; then
+    /// sub-bundles before merges (leaf-first). The order as before the record.
+    LeafFirst,
+    /// Cap merges in flight first as in `LeafFirst`; then fee class; then the node nearest its root
+    /// first (the deepest), a Top before an Internal (merge-first).
+    MergeFirst,
+    /// Every task of a tree a cap merge in flight is planned over (the cap merges and every node
+    /// under them, the deadline cut's tree among them) first, longest remaining chain to the cap
+    /// root first across all such trees (Hu 1961); the rest as in `LeafFirst`.
+    CapTreeFirst,
+    /// As `CapTreeFirst`, but the trees one after another: the tree whose root was planned first
+    /// (the earliest deadline) first, longest remaining chain first inside it; the rest as in
+    /// `LeafFirst` (deadline-aware). The default since the record.
+    #[default]
+    DeadlineAware,
+}
+
 /// Predicted task times, used for leases and for the remaining-chain order until a miner has its own record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskTimes {
@@ -119,6 +141,8 @@ pub struct Config {
     /// A root the node accepted keeps its records reserved this many blocks after it was last seen
     /// in the node's mempool ([`crate::Bundler::bundle_delivered`]); then they are free again.
     pub delivered_hold_blocks: u32,
+    /// The order ready tasks go out in (`docs/dispatch-order.md`).
+    pub dispatch_order: DispatchOrder,
 }
 
 impl Config {
@@ -176,6 +200,7 @@ impl Default for Config {
             lease_kind_floor: true,
             prepared_max: 2,
             delivered_hold_blocks: 3,
+            dispatch_order: DispatchOrder::DeadlineAware,
         }
     }
 }

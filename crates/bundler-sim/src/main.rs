@@ -7,9 +7,11 @@
 //!   `pair_lease=1` (C-24); `lease_floor=1` (C-27); env `SIM_TOP_FIRST=1`: a one-slot miner holding a pair proves the Top first.
 //! - `gen-samples profile=fast-a|slow-a|a2-b1 seed=1`: print a synthetic samples file (data/).
 //! - `stats n=1500 workers=87 runs=1`: one burst a seed with the bundler's counters.
+//! - `dispatch n=220 provers=4 kill=30 orders=leaf,merge,captree,deadline seeds=1..5` (or `rate=20 secs=750`):
+//!   the dispatch-order study (`docs/dispatch-order.md`, `src/dispatch.rs`), fast-testnet task times.
 //! - `steady pools=2 miners=60 rate=20 duration=3600 seed=1 policy=tp4|drop recap=1 handoff=0.5 ...`.
 
-use bundler_core::{Config, LivenessPolicy};
+use bundler_core::{Config, DispatchOrder, LivenessPolicy};
 use bundler_sim::*;
 use std::collections::BTreeMap;
 
@@ -151,6 +153,72 @@ fn main() {
             println!("simulated   payees={} max_bundle_transfers={} max_run_outputs={} mean_run_outputs={:.0} max_w5_bytes={} w5_limit={}", kv.get("payees").map_or("one-a-miner", |s| s.as_str()), r.max_bundle_transfers, r.max_run, r.run_outputs as f64 / (r.bundles_own + r.bundles_foreign).max(1) as f64, r.max_w5_bytes, yugen_ref::params::BLOCK_WEIGHT_MAX - yugen_ref::params::LEAF_RESERVE);
             println!("simulated   dead_weight_bytes={} of bundle_bytes={} ({:.2}%)", r.dead_weight_bytes, r.bundle_bytes, 100.0 * r.dead_weight_bytes as f64 / r.bundle_bytes.max(1) as f64);
         }
+        "dispatch" => dispatch_mode(&kv),
         _ => eprintln!("usage: bundler-sim burst|needed|steady key=value ... (see src/main.rs)"),
+    }
+}
+
+/// `dispatch`: each order over the same seeds; one line an order, SIMULATED.
+fn dispatch_mode(kv: &BTreeMap<String, String>) {
+    use bundler_sim::dispatch::{run, Arrivals, DParams};
+    let f = |k: &str, d: f64| kv.get(k).map_or(d, |v| v.parse().expect(k));
+    let arrivals = match kv.get("rate") {
+        Some(_) => Arrivals::Stream { rate: f("rate", 20.0), secs: f("secs", 750.0) },
+        None => Arrivals::Burst(f("n", 220.0) as u64),
+    };
+    let (s0, s1) = kv.get("seeds").map_or((1, 5), |v| {
+        let (a, b) = v.split_once("..").expect("seeds=a..b");
+        (a.parse().expect("seed"), b.parse().expect("seed"))
+    });
+    for o in kv.get("orders").map_or("leaf,merge,captree,deadline", |s| s.as_str()).split(',') {
+        let order = match o {
+            "leaf" => DispatchOrder::LeafFirst,
+            "merge" => DispatchOrder::MergeFirst,
+            "captree" => DispatchOrder::CapTreeFirst,
+            "deadline" => DispatchOrder::DeadlineAware,
+            _ => panic!("orders: leaf, merge, captree, deadline"),
+        };
+        let (mut cut, mut idle, mut p50, mut worst, mut done, mut first, mut blocks) = (vec![], vec![], vec![], 0.0f64, vec![], vec![], vec![]);
+        let (mut left, mut expired) = (0u64, 0u64);
+        for seed in s0..=s1 {
+            let p = DParams {
+                seed,
+                provers: f("provers", 4.0) as u32,
+                arrivals,
+                order,
+                kill_at_ms: kv.get("kill").map(|v| (v.parse::<f64>().expect("kill") * 1000.0) as u64),
+                blocks_max: f("blocks", 40.0) as u32,
+                max_bundle: f("max_bundle", 1500.0) as usize,
+                ..DParams::default()
+            };
+            let r = run(p);
+            cut.extend(r.cut_to_deliver_ms.iter().map(|x| *x as f64 / 1000.0));
+            idle.push(r.idle_share);
+            p50.push(r.latency_p50_s);
+            worst = worst.max(r.latency_max_s);
+            done.push(r.done_s.unwrap_or(f64::INFINITY));
+            first.push(r.per_block.iter().position(|x| *x > 0).map_or(-1.0, |i| (i + 1) as f64));
+            left += r.submitted - r.mined;
+            expired += r.leases_expired;
+            if seed == s0 {
+                blocks = r.per_block.clone();
+            }
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
+        println!(
+            "simulated dispatch order={o} {} provers={} kill={} seeds={s0}..{s1} cut_to_deliver_mean_s={:.1} cut_to_deliver_max_s={:.1} idle_pct={:.1} latency_p50_mean_s={:.1} latency_max_s={:.1} done_mean_s={:.1} done_max_s={:.1} first_block_mean={:.1} left={left} leases_expired={expired} per_block_seed{s0}={blocks:?}",
+            kv.get("rate").map_or(format!("n={}", f("n", 220.0)), |r| format!("rate={r} secs={}", f("secs", 750.0))),
+            f("provers", 4.0),
+            kv.get("kill").map_or("-", |s| s.as_str()),
+            mean(&cut),
+            max(&cut),
+            100.0 * mean(&idle),
+            mean(&p50),
+            worst,
+            mean(&done),
+            max(&done),
+            mean(&first),
+        );
     }
 }
