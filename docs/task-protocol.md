@@ -227,7 +227,8 @@ operator turns the rule off with `--miner-silence-ms 0`.
 `predict_a_ms`, `predict_b_internal_ms`, `predict_b_top_ms`, `dispatch_order`, `miner_silence_ms`,
 `miner_gone_ms`, `lease_permille` and `deadline_cut`. A prover is named in the log by `miner`, the
 bundler's number for it, and `payout_id`, the first 4 bytes of the SHA-256 of its payout script in
-hex; the `liveness new` line, once per prover, ties the two together. The liveness lines:
+hex; the `liveness new` line, once per prover number (a prover pulling by
+`payout` keeps its number while the daemon runs), ties the two together. The liveness lines:
 
 ```
 liveness new miner=1073741825 payout_id=1a2b3c4d push=false
@@ -246,7 +247,9 @@ block line comes once per connected block when any of its counts is not zero; `m
 provers that held leases. The same totals since start are in the core's `Stats` (`leases_expired`,
 `leases_released_silent`, `miners_gone`, `requeue_wakes`). `timing proof` lines are sampled (at most
 64 a block beyond cap nodes and rejections, `timing.rs`), `timing lease_expired` lines are capped
-with the rejections at 128 a block; the block line counts every one.
+with the rejections at 128 a block; the block line counts every one. `liveness` lines are not
+capped per block (one per state change of a prover); like every line they fall under the
+10,000-line undrained bound.
 
 ## 4. Proof bytes
 

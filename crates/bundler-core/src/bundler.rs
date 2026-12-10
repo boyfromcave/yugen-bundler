@@ -913,14 +913,16 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     }
 
     /// Where a held transfer is on its way to a bundle (contract §2.2 `stage`); `None` when it is not
-    /// held. Walks from its sub-bundle to its root: the lowest cap merge above it names the cut.
+    /// held (or, never expected, a node on its path is missing). Walks from its sub-bundle to its
+    /// root: under a cap or drain merge it is cut, and `cut_at_ms` is the topmost capped ancestor's
+    /// `created_ms`, the plan time [`Self::cap_tree_of`] uses (a reused tree keeps its older time).
     pub fn stage(&self, nf1: &Nf) -> Option<TransferStage> {
         let e = self.mempool.entries.get(nf1)?;
         let EntryState::Covered(mut id) = e.state else { return Some(TransferStage::Admitted) };
         let mut cut = None;
         loop {
             let n = self.nodes.get(&id)?;
-            if cut.is_none() && n.is_cap() {
+            if cut.is_some() || n.is_cap() {
                 cut = Some(n.created_ms);
             }
             if self.delivered.contains_key(&id) {

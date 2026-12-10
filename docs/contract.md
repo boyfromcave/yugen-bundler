@@ -167,8 +167,9 @@ open wallet listener (§2.3a) never admits first.
 bundler holds also carries `stage`, and `cut_at_ms` once it is cut:
 `{"status":"pending","stage":"cut","cut_at_ms":1765280000000}`. `stage` is `admitted` (held, in no
 node of the tree yet), `proving` (in a node of the tree, not under a planned cap), `cut` (under a
-cap merge planned for a block deadline or by a cap trigger) or `delivered` (its root is in the
-node's mempool, not mined yet). `cut_at_ms` is when that cap was planned, in the bundler's Unix
+cap merge planned for a block deadline or by a cap trigger, or under an idle drain merge) or `delivered` (its root is in the
+node's mempool, not mined yet). `cut_at_ms` is when the tree's topmost cap was planned (a tree reused by a later plan keeps
+its first time), in the bundler's Unix
 milliseconds. `status` is unchanged by them and remains the answer to act on; a wallet that reads
 only `status` sees what it saw before. Neither field appears on `mined`, `dropped` or `unknown`, nor
 while admit first is still verifying the transfer.
