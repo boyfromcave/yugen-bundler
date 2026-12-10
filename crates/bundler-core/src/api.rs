@@ -337,10 +337,14 @@ impl<V: ProofVerifier + DepositCheck + Send + 'static> CoreApi<V> {
             let mut g = self.inner.lock().unwrap();
             let now = (self.clock)();
             g.b.miner_seen(now, mid, rtt);
+            let before = g.b.jobs_seq();
             match g.b.admit_proof(now, tid, mid, proof) {
                 Err(r) => {
                     g.b.poll(now);
                     g.route_notices();
+                    if g.b.jobs_seq() != before {
+                        self.changed.notify_all();
+                    }
                     return Ok(r);
                 }
                 Ok(p) => {

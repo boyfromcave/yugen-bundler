@@ -961,8 +961,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                         }
                         self.refresh_pair(node);
                     } else if task.state == TaskState::Ready && task.active() == 0 {
-                        self.leased.remove(&t);
-                        self.ready.insert(t);
+                        self.requeue(t);
                     }
                 }
             }
@@ -1712,8 +1711,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 }
                 self.refresh_pair(node);
             } else if t.state == TaskState::Ready && t.active() == 0 {
-                self.leased.remove(&id);
-                self.ready.insert(id);
+                self.requeue(id);
             }
         }
     }
@@ -2307,8 +2305,8 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
     /// ([`Bundler::next_timer`]). Returns the tasks pushed to miners, pair members a pull
     /// designated for push miners first.
     pub fn poll(&mut self, now: Ms) -> Vec<Assignment> {
-        self.expire_leases(now);
         let before = self.jobs_seq;
+        self.expire_leases(now);
         self.assemble(now);
         let mut out = std::mem::take(&mut self.outbox);
         out.extend(self.place(now));
@@ -2695,6 +2693,15 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.on_proven(now, id)
     }
 
+    /// An unpaired task whose last copy ended is ready again. The long-poll sequence moves, so a
+    /// prover held in `getbundletemplate` is woken now, not at `LONGPOLL_MAX_MS` (contract §3.2).
+    fn requeue(&mut self, tid: TaskId) {
+        self.leased.remove(&tid);
+        if self.ready.insert(tid) {
+            self.jobs_seq += 1;
+        }
+    }
+
     fn release(&mut self, tid: TaskId, mid: MinerId) {
         let mut pair_node = None;
         if let Some(t) = self.tasks.get_mut(&tid) {
@@ -2704,8 +2711,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if t.paired() {
                 pair_node = Some(t.node);
             } else if t.state == TaskState::Ready && t.active() == 0 {
-                self.leased.remove(&tid);
-                self.ready.insert(tid);
+                self.requeue(tid);
             }
         }
         if let Some(m) = self.miners.get_mut(&mid) {
