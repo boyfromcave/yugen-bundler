@@ -274,6 +274,16 @@ impl Miner {
     pub fn prepared(&self) -> usize {
         (self.busy.len() + self.reserved as usize).saturating_sub(self.info.slots as usize)
     }
+    /// Leases of `kind`'s system that wait on the card behind others: the leases beyond its slots
+    /// ([`Self::prepared`]), or beyond its slots of that system (`slots_a`, `slots_b`; a held Top
+    /// counts as B), whichever is more. Counts a lease of that system just issued.
+    pub fn waiting(&self, kind: TaskKind) -> usize {
+        let own = match kind {
+            TaskKind::A => self.busy_a.len().saturating_sub(self.info.slots_a as usize),
+            _ => (self.busy.len() - self.busy_a.len() + self.reserved as usize).saturating_sub(self.info.slots_b as usize),
+        };
+        self.prepared().max(own)
+    }
     /// Exponentially weighted record of the miner's own times (weight 0.3 on the new sample).
     pub fn observe(&mut self, kind: TaskKind, ms: Ms) {
         let mix = |old: Ms| (old * 7 + ms * 3) / 10;
@@ -308,6 +318,10 @@ pub struct Assignment {
     pub speculative: bool,
     pub issued_ms: Ms,
     pub deadline_ms: Ms,
+    /// This copy's index among its task's leases (`Task::leases`): with the task and the miner it
+    /// names this one lease (the wire `task_id`), so a notice about an earlier copy of the task
+    /// leased to the same miner never names this one.
+    pub copy: u32,
 }
 
 /// The placement policy (prover-market design D-2, §0b): which idle miner gets a task.

@@ -52,6 +52,8 @@ pub struct Notice {
     pub task: TaskId,
     pub miner: MinerId,
     pub kind: NoticeKind,
+    /// The copy the notice is about (its index in `Task::leases`, [`Assignment::copy`]).
+    pub copy: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,10 +680,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         if t.state != TaskState::Done {
             t.state = TaskState::Cancelled;
         }
-        for l in t.leases.iter_mut().filter(|l| !l.released) {
+        for (i, l) in t.leases.iter_mut().enumerate().filter(|(_, l)| !l.released) {
             l.released = true;
             self.events.push(Event::CancelTask { task: id, miner: l.miner });
-            self.notices.push(Notice { task: id, miner: l.miner, kind: NoticeKind::Withdrawn });
+            self.notices.push(Notice { task: id, miner: l.miner, kind: NoticeKind::Withdrawn, copy: i as u32 });
             self.stats.copies_cancelled += 1;
             if let Some(m) = self.miners.get_mut(&l.miner) {
                 m.busy.remove(&id);
@@ -1803,12 +1805,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             let t = self.tasks.get_mut(&id).unwrap();
             let node = t.node;
             let (kind, depth) = (t.kind, self.nodes.get(&node).map_or(0, |n| n.depth));
-            for l in t.leases.iter_mut().filter(|l| !l.expired && !l.released && Self::lease_end(l) <= now) {
+            for (i, l) in t.leases.iter_mut().enumerate().filter(|(_, l)| !l.expired && !l.released && Self::lease_end(l) <= now) {
                 l.expired = true;
                 l.timed_out = true;
                 self.stats.leases_expired += 1;
                 self.timing.lease_expired(l.miner.0, kind, depth, now.saturating_sub(l.issued_ms), Self::lease_end(l).saturating_sub(l.issued_ms));
-                self.notices.push(Notice { task: id, miner: l.miner, kind: NoticeKind::Expired });
+                self.notices.push(Notice { task: id, miner: l.miner, kind: NoticeKind::Expired, copy: i as u32 });
                 if let Some(m) = self.miners.get_mut(&l.miner) {
                     m.missed += 1;
                 }
@@ -1873,12 +1875,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             let mut voids = Vec::new();
             let task = self.tasks.get_mut(&t).unwrap();
             let label = crate::timing::kind_label(task.kind, self.nodes.get(&task.node).map_or(0, |n| n.depth));
-            for l in task.leases.iter_mut().filter(|l| live(l)) {
+            for (i, l) in task.leases.iter_mut().enumerate().filter(|(_, l)| live(l)) {
                 *released.entry(l.miner).or_default().entry(label.clone()).or_default() += 1;
                 l.released = true;
                 l.expired = true;
                 self.stats.leases_released_silent += 1;
-                self.notices.push(Notice { task: t, miner: l.miner, kind: NoticeKind::Expired });
+                self.notices.push(Notice { task: t, miner: l.miner, kind: NoticeKind::Expired, copy: i as u32 });
                 self.silent_slots.insert((l.miner, t), Self::lease_end(l));
                 voids.extend(l.desig);
             }
@@ -1996,13 +1998,14 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         // 2^lease_growth_max), so a task whose true time exceeds any prediction still completes.
         let grown = self.tasks[&tid].leases.iter().filter(|l| l.timed_out).count().min(self.cfg.lease_growth_max as usize) as u32;
         let deadline_ms = now + (predicted * self.cfg.lease_permille / 1000) * (1u64 << grown) + 2 * rtt + self.cfg.handoff_ms;
-        let (node, kind) = {
+        let (node, kind, copy) = {
             let t = self.tasks.get_mut(&tid).unwrap();
             if !t.leases.is_empty() && !speculative && !t.paired() {
                 self.stats.reassigned += 1;
             }
+            let copy = t.leases.len() as u32;
             t.leases.push(Lease { miner: mid, script: script.clone(), statement, desig, issued_ms: now, deadline_ms, speculative, expired: false, timed_out: false, released: false, received: false, received_ms: 0 });
-            (t.node, t.kind)
+            (t.node, t.kind, copy)
         };
         self.ready.remove(&tid);
         self.leased.insert(tid);
@@ -2011,7 +2014,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             self.stats.speculative_issued += 1;
         }
         let n = &self.nodes[&node];
-        Assignment { task: tid, miner: mid, node, kind, statement, desig, payout: script, depth: n.depth, class: n.class, arity: n.arity() as u8, auth_mode: n.mode, critical: self.critical(n), speculative, issued_ms: now, deadline_ms }
+        Assignment { task: tid, miner: mid, node, kind, statement, desig, payout: script, depth: n.depth, class: n.class, arity: n.arity() as u8, auth_mode: n.mode, critical: self.critical(n), speculative, issued_ms: now, deadline_ms, copy }
     }
 
     /// C-28 gap 2: an Internal copy is announced with its own record cell; when its node's pair is
@@ -2025,12 +2028,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 continue;
             }
             // A verified Internal's prover is told too: the list names its record.
-            let to: Vec<MinerId> = match (t.state, t.done_by) {
-                (TaskState::Done, Some(m)) => vec![m],
-                _ => t.leases.iter().filter(|l| !l.released && !l.expired).map(|l| l.miner).collect(),
+            let to: Vec<(MinerId, u32)> = match (t.state, t.done_by) {
+                (TaskState::Done, Some(m)) => t.leases.iter().rposition(|l| l.miner == m).map(|i| (m, i as u32)).into_iter().collect(),
+                _ => t.leases.iter().enumerate().filter(|(_, l)| !l.released && !l.expired).map(|(i, l)| (l.miner, i as u32)).collect(),
             };
-            for miner in to {
-                self.notices.push(Notice { task: *tid, miner, kind: NoticeKind::Records(cells) });
+            for (miner, copy) in to {
+                self.notices.push(Notice { task: *tid, miner, kind: NoticeKind::Records(cells), copy });
             }
         }
     }
@@ -2175,7 +2178,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.top_queue.remove(&id);
         self.nodes.get_mut(&id).unwrap().desigs[d as usize].early.as_mut().unwrap().top_issued = true;
         let (_, tt) = self.pair_tasks(id);
-        let a = self.issue(now, tt, mt, false, st, digest, Some(d));
+        let mut a = self.issue(now, tt, mt, false, st, digest, Some(d));
+        // The miner may have been announced tasks beyond its slots since its slot was held (C-28):
+        // the Top waits behind them on its card, so its lease covers them as theirs do.
+        self.extend_prepared(&mut a);
         if self.miners.get(&mt).is_some_and(|m| m.info.push) {
             self.outbox.push(a);
         } else {
@@ -2292,7 +2298,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         for (i, tid) in [ta, tt].into_iter().enumerate() {
             let kind = self.tasks[&tid].kind;
             let t = self.tasks.get_mut(&tid).unwrap();
-            for l in t.leases.iter_mut().filter(|l| l.desig == Some(d)) {
+            for (ci, l) in t.leases.iter_mut().enumerate().filter(|(_, l)| l.desig == Some(d)) {
                 if had[i] && l.released && !l.expired {
                     // The member that was verified: its proving time is lost.
                     if reissue {
@@ -2308,7 +2314,7 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                         self.stats.void_ms += now.saturating_sub(l.issued_ms);
                     }
                     self.events.push(Event::CancelTask { task: tid, miner: l.miner });
-                    self.notices.push(Notice { task: tid, miner: l.miner, kind: NoticeKind::Withdrawn });
+                    self.notices.push(Notice { task: tid, miner: l.miner, kind: NoticeKind::Withdrawn, copy: ci as u32 });
                     if let Some(m) = self.miners.get_mut(&l.miner) {
                         m.busy.remove(&tid);
                         m.busy_a.remove(&tid);
@@ -2578,9 +2584,13 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
                 continue;
             }
             let (node, kind) = (t.node, t.kind);
-            // The puller takes both members when it wants and can take both and has room for two.
+            // The puller takes both members when it wants and can take both and has room for two: free
+            // slots, or announced ahead within `prepared_max` (C-28; each lease then covers the wait,
+            // `extend_prepared`). Free slots alone would starve a reissued pair once miners are held
+            // to their slots (`Config::undeclared_slots`): a busy puller rarely has two.
             let other = if kind == TaskKind::A { TaskKind::BTop } else { TaskKind::A };
-            let both = idle && m.can(other) && m.room(other) && want(other, depth) && out.len() + 2 <= max && m.free() >= 2;
+            let ahead_room = prep.saturating_sub(m.prepared());
+            let both = m.can(other) && want(other, depth) && out.len() + 2 <= max && ((idle && m.room(other) && m.free() >= 2) || (ahead_room > 0 && m.free() + ahead_room >= 2));
             let pair = if both { Some((mid, mid)) } else { self.choose_pair(now, node, Some((kind, mid)), &[]).filter(|(a, t)| *a != *t) };
             // A lone pull miner whose client asks for one system (or one task) at a time: no other
             // miner can take the partner, so it takes both; the partner is returned with this task
@@ -2603,7 +2613,10 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
             if out.len() >= max {
                 break;
             }
-            if let Some(a) = self.try_early_a_for(now, id, Some(mid)) {
+            // Not bounded by its slots (one A for each node whose Internals it holds, so the A is
+            // proved beside them), but its lease covers what waits ahead of it on the card.
+            if let Some(mut a) = self.try_early_a_for(now, id, Some(mid)) {
+                self.extend_prepared(&mut a);
                 out.push(a);
             }
         }
@@ -2615,11 +2628,12 @@ impl<V: ProofVerifier + DepositCheck> Bundler<V> {
         self.miners.iter().any(|(id, m)| *id != mid && !m.gone && m.can(kind))
     }
 
-    /// A copy issued beyond its miner's slots (prepared, C-28) starts only when slots free: its lease
-    /// also covers one predicted task time for each prepared copy up to and including it.
+    /// A copy issued beyond its miner's slots, or beyond its slots of the copy's system (prepared,
+    /// C-28), starts only when slots free: its lease also covers one predicted task time for each
+    /// such copy up to and including it ([`crate::node::Miner::waiting`]).
     fn extend_prepared(&mut self, a: &mut Assignment) {
         let Some(m) = self.miners.get(&a.miner) else { return };
-        let k = m.prepared() as u64;
+        let k = m.waiting(a.kind) as u64;
         if k == 0 {
             return;
         }

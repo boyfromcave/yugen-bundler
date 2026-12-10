@@ -39,8 +39,37 @@ predict_bt=14.2 n=220 slots=8 scale=0:4,30:3 silent_every=1 runs=20 silence=60` 
 for the rule off): four provers, one goes silent at 30 s. Test
 `a_vanished_prover_costs_at_most_its_silence_deadline`.
 
+## Pull provers and card queues
+
+`pull` (`src/pull.rs`) runs the planner as `yugen-bundlerd` does (deadline cut, `cap_flight_max` 4,
+60 s blocks, run 12's predictions A 20 s, B Internal 25 s, B Top 24 s) against provers that take
+their work through `getbundletemplate` (`Bundler::pull_ahead`, as `CoreApi` calls it) and read their
+notices. Its card model has a queue of its own, which the other modes lack: a task leased but not
+started waits on the card while its lease runs.
+
+| Part | Model |
+|---|---|
+| Card | one payout; System B on the card (`k_b` 2 at once), System A on the host (`k_a` 1); jobs of a lane share it (two at once each at half speed, times `b_gain`) |
+| Client | each lane polls every 500 to 600 ms while it has fewer than `k + 1` jobs started or queued, for at most `2 - held` tasks; the other system's tasks go to the other lane; it declares no slots unless `declare=S,A,B` |
+| Notices | read after each poll; an `expired` or `withdrawn` notice drops a held, not yet queued, task it names; a queued or running one is proved and submitted anyway |
+| Job times | alone on the card: A 1.0 to 1.4 s (sub), 1.2 to 1.8 s (merge); B log-normal, Internal 5 s and Top 4.5 s at depth 0 (`bscale` multiplies every B time); the bundler's check 0.2 s (A), 0.9 s (B) |
+| Arrivals | `n` transfers evenly over `arrive` s, from `arrive_at` s after a block (25 s: the cut comes during arrival, as in run 12) |
+| A vanishing card | `kill=100`: the card holding the most leases stops calling 100 s after the first cut, as one destroyed mid-run |
+
+`cap=255,255,255 ids=task` is the bundler before the lease fix (docs/lease-sizing.md); the
+defaults are the fix. Calibration: `bscale=1` puts the simulated large roots of run 12 at 313 to
+1,489 s after their cut with 161 expired leases a run, against 981 and 1,329 s and 105 measured.
+
+```text
+bundler-sim pull n=219 cards=4 kill=100 seeds=1..10 cap=255,255,255 ids=task   # before
+bundler-sim pull n=219 cards=4 kill=100 seeds=1..10                            # after
+bundler-sim pull n=1500 cards=40 seeds=1..3                                    # scale
+```
+
+Tests `crates/bundler-core/tests/lease_backlog.rs` hold the same properties over `CoreApi`.
+
 ## Modes
 
 See the header of `crates/bundler-sim/src/main.rs`: `burst`, `needed`, `stats`, `steady`,
-`autoscale`, `gen-samples`, `dispatch` (the dispatch-order study, `src/dispatch.rs`,
+`autoscale`, `gen-samples`, `pull` (above), `dispatch` (the dispatch-order study, `src/dispatch.rs`,
 `docs/dispatch-order.md`: its own model, fast-testnet task-time distributions instead of a samples file). Run the tests in release: `cargo test --release -p bundler-sim`.

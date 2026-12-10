@@ -2,6 +2,7 @@
 //! (`bundler-core`) with mock proofs. See `docs/sim.md` for the model.
 
 pub mod dispatch;
+pub mod pull;
 pub mod samples;
 pub mod sim;
 
